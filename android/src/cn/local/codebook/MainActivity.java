@@ -228,8 +228,8 @@ public final class MainActivity extends Activity {
         input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);input.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         pad(input,4,7,4,5);composer.addView(input,params(F,W));
         LinearLayout toolbar=box(true);limit=action("","正文上限与设置",12,v->settings());pad(limit,5,0,7,0);
-        limit.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);limit.setMinHeight(dp(40));limit.setMaxLines(2);
-        limit.setEllipsize(TextUtils.TruncateAt.END);toolbar.addView(limit,new LinearLayout.LayoutParams(0,W,1));
+        limit.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);limit.setMinHeight(dp(40));
+        toolbar.addView(limit,new LinearLayout.LayoutParams(0,W,1));
         focus=action("定位","定位片段",13,v->{if(!busy)focusSource();});
         toolbar.addView(focus,params(47,43));
         photo=action("图片","选择一至三张图片",13,v->pickImages());toolbar.addView(photo,params(48,43));

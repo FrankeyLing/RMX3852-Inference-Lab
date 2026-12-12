@@ -78,7 +78,7 @@ public final class ModelStore {
         return i==QWEN_SMALL?"Q4_0":(i==QWEN9_Q3||fourth(i))?"Q3_K_M":"Q4_K_M";
     }
     static String label(int i){
-        return qwen9(i)||i==QWEN27||fourth(i)?TITLES[i]+" · "+quantization(i):TITLES[i];
+        return isModel(i)?TITLES[i]+" · "+quantization(i):TITLES[i];
     }
     static boolean supports(int i,boolean general){
         return isModel(i)&&(general?general(i):i<QWEN4);

@@ -247,7 +247,17 @@ public final class ModeTest {
                 "Keep existing model identifiers");
         check(!ModelStore.isModel(ModelStore.TABLE) && !ModelStore.complete(ModelStore.TABLE,true,true),"No standalone table");
         for(int mask=0;mask<4;mask++)check(ModelStore.complete(11,(mask&1)!=0,(mask&2)!=0)==(mask==3),"Both shards required");
+        String[] formats={"Q4_K_M","Q4_K_M","Q4_0","Q4_K_M","Q4_K_M","Q4_K_M","Q4_K_M",
+                "Q3_K_M","UD-IQ2_XXS","Q3_K_M","Q3_K_M","UD-IQ1_S"};
+        check(formats.length==ModelStore.COUNT,"Every selectable model needs a format");
         for(int id=0;id<ModelStore.FILES.length;id++){
+            String expected=ModelStore.TITLES[id];
+            if(ModelStore.isModel(id)){
+                String suffix=id==ModelStore.FLASH?"-00001-of-00002.gguf":".gguf";
+                check(ModelStore.FILES[id].endsWith("-"+formats[id]+suffix),"File quantization: "+id);
+                expected+=" · "+formats[id];
+            }
+            check(ModelStore.label(id).equals(expected),"Catalog label: "+expected);
             check(ModelStore.checkOnImport(id,false)==(id!=11&&id!=12),"Manual flash import");
             check(ModelStore.checkOnImport(id,true),"Manual catalog");
             check(Engine.program(id).equals(id==11?"libsession-flash.so":"libsession.so"),"Isolated runtime");
