@@ -123,7 +123,7 @@ public final class ChatStoreTest {
         for (int id = 0; id < ModelStore.COUNT; id++) {
             final int model = id;
             ChatStore.Options option = chats.options(id);
-            int expected = id == ModelStore.HORIZON ? 4096 : id < 3 ? 65536 : 16384;
+            int expected = id == ModelStore.HORIZON || id >= 8 ? 4096 : id < 3 ? 65536 : 16384;
             require(option.window == expected && option.limit == 1024, "Default window");
             require(option.mode == (id == 1 ? Engine.Mode.QUICK : Engine.Mode.FULL), "Default mode");
             require(!option.cpu && !option.thinking && option.budget == 2048, "Default switches");
@@ -131,6 +131,11 @@ public final class ChatStoreTest {
             require(option.effort.equals(expectedEffort) && option.nativeEffort().equals("off"), "Default effort");
             for (Engine.Mode mode : Engine.Mode.values()) {
                 require(ChatStore.mode(mode.sparse, mode.joint) == mode, "Checkbox combinations");
+                if (model >= 7 && mode != Engine.Mode.FULL) {
+                    reject(() -> new ChatStore.Options(model, 4096, 512, mode, false, false, 2048, "on"));
+                    reject(() -> new ChatStore.Options(model, 4096, 512, mode, true, false, 2048, "on"));
+                    continue;
+                }
                 ChatStore.Options chosen = new ChatStore.Options(id, 4096, 512, mode, false,
                         Engine.supportsThinking(id), 2048, expectedEffort);
                 chats.saveOptions(chosen, new ChatStore.Options[0]);
@@ -193,6 +198,86 @@ public final class ChatStoreTest {
         ChatStore old = open(legacy);
         require(old.options(4).window == 8192 && old.options(4).cpu, "Legacy global settings");
         require(!old.options(3).cpu && old.options(3).window == 16384, "Do not spread global settings");
+        require(!old.options(7).cpu && old.options(7).window == 16384, "9B variants keep separate preferences");
+        legacy.values.put("unified_model_7_mode", "QUICK_JOINT");
+        legacy.values.put("unified_model_7_cpu", true);
+        require(old.options(7).mode == Engine.Mode.FULL && !old.options(7).cpu, "Reject stale unsupported options");
+        require(!ChatStore.supportsCpu(7), "No compatibility mode for the fixed plan");
+        long existing = old.save(0, 4, "old model");
+        long added = old.save(0, 7, "new model");
+        ChatStore restored = open(legacy);
+        require(restored.modelFor(existing) == 4 && restored.modelFor(added) == 7 &&
+                restored.turns(existing).equals("old model"), "Both 9B variants retain their own conversations");
+    }
+
+    private static void sameOptions(ChatStore.Options expected, ChatStore.Options actual, boolean debug) {
+        require(actual.debug == debug && actual.model == expected.model && actual.window == expected.window &&
+                actual.limit == expected.limit && actual.mode == expected.mode && actual.cpu == expected.cpu &&
+                actual.thinking == expected.thinking && actual.budget == expected.budget &&
+                actual.effort.equals(expected.effort), "Per-model settings or profile changed");
+    }
+
+    private static void debugProfiles() throws Exception {
+        require(Arrays.equals(ChatStore.answers(false), new int[]{512,1024,2048,4096}), "Normal answer choices");
+        require(Arrays.equals(ChatStore.budgets(false), new int[]{2048,4096,8192}), "Normal thinking choices");
+        require(Arrays.equals(ChatStore.answers(true), new int[]{512,1024,2048,4096,8192,16384,32768}), "Extended answers");
+        require(Arrays.equals(ChatStore.budgets(true), new int[]{2048,4096,8192,16384,32768}), "Extended thinking");
+        for (boolean debug : new boolean[]{false,true}) {
+            ChatStore.answers(debug)[0] = 256;
+            ChatStore.budgets(debug)[0] = 0;
+            require(ChatStore.answers(debug)[0] == 512 && ChatStore.budgets(debug)[0] == 2048, "Independent choices");
+            for (int invalid : new int[]{Integer.MIN_VALUE,-1,0,256,1025,4095,8193,32769,65536,Integer.MAX_VALUE}) {
+                require(!ChatStore.validBudget(invalid,debug) && !ChatStore.validLimit(invalid,debug), "Invalid tier");
+                reject(() -> ChatStore.totalOutput(invalid,0,debug));
+                if (invalid != 0) reject(() -> ChatStore.totalOutput(512,invalid,debug));
+            }
+        }
+        Memory db = new Memory();
+        ChatStore store = open(db);
+        ChatStore.Options[] empty = new ChatStore.Options[0];
+        for (int i = 0; i < ModelStore.COUNT; i++) {
+            final int id = i;
+            ChatStore.Options original = store.options(id);
+            sameOptions(original, store.options(id, true), true);
+            boolean supports = Engine.supportsThinking(id);
+            String effort = id == ModelStore.HORIZON ? "low" : "on";
+            ChatStore.Options normal = new ChatStore.Options(id,4096,512,Engine.Mode.FULL,
+                    ChatStore.supportsCpu(id),supports,2048,effort);
+            store.saveOptions(normal, empty);
+            Map<String,Object> before = new HashMap<>(db.values);
+            sameOptions(normal, store.options(id,true), true);
+            require(before.equals(db.values), "Entering debug cannot write any settings");
+            ChatStore.Options extended = new ChatStore.Options(id,65536,16384,Engine.Mode.FULL,false,supports,
+                    32768,effort,true);
+            store.saveOptions(extended, empty);
+            require(db.values.entrySet().containsAll(before.entrySet()), "No normal settings overwritten");
+            sameOptions(extended, open(db).options(id,true), true);
+            sameOptions(normal, open(db).options(id), false);
+            store.saveOptions(original, empty);
+            sameOptions(extended, store.options(id,true), true);
+            sameOptions(original, store.options(id,false), false);
+            before = new HashMap<>(db.values);
+            reject(() -> store.saveOptions(extended,new ChatStore.Options[]{normal}));
+            reject(() -> store.saveOptions(normal,new ChatStore.Options[]{extended}));
+            require(before.equals(db.values), "Reject mixed saves atomically");
+            reject(() -> new ChatStore.Options(id,65536,32768,Engine.Mode.FULL,false,true,32768,effort,true));
+            reject(() -> new ChatStore.Options(id,65536,16384,Engine.Mode.FULL,false,true,32768,effort,false));
+            if (!supports) reject(() -> new ChatStore.Options(id,65536,512,Engine.Mode.FULL,false,true,2048,effort,true));
+            ChatStore.Options off = new ChatStore.Options(id,65536,32768,Engine.Mode.FULL,false,false,32768,effort,true);
+            store.saveOptions(off,empty);
+            sameOptions(off, open(db).options(id,true), true);
+            require("off".equals(off.nativeEffort()), "Inactive budget uses no space");
+        }
+        db.values.put("unified_model_4_window",65536);
+        db.values.put("unified_model_4_limit",8192);
+        db.values.put("unified_model_4_budget",16384);
+        ChatStore.Options restored = store.options(4);
+        require(restored.window == 16384 && restored.limit == 1024 && restored.budget == 2048,
+                "Do not accept debug tiers in normal preferences");
+        db.values.put("unified_debug_model_8_window","bad");
+        db.values.put("unified_debug_model_8_thinking",true);
+        ChatStore.Options invalid = store.options(8,true);
+        require(invalid.window == 4096 && invalid.limit == 1024 && !invalid.thinking, "Safe debug recovery");
     }
 
     private static void failureCases() throws Exception {
@@ -217,6 +302,7 @@ public final class ChatStoreTest {
         migration(true);
         migration(false);
         options();
+        debugProfiles();
         failureCases();
         System.out.println("Passed chat migration, deletion, per-model settings and budget checks.");
     }

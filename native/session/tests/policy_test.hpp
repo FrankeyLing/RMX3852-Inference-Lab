@@ -1,11 +1,25 @@
 #pragma once
 #include "policy.hpp"
 
-static void verify_policy() {
+static void verify_policy_limits(const std::string &flag) {
     using namespace cb_policy;
-    int accepted=0, rejected=0;
-    for (int i=0; i<7; ++i) for (int ctx : {4096,8192,16384,32768,65536}) {
-        if (i>=3 && ctx>16384) continue;
+    const bool debug=flag=="1";
+    int accepted=0, rejected=0, outputs=0;
+    auto check_outputs=[&](const Config &config,const string &prompt) {
+        assert(config.debug_limits==debug);
+        for (uint32_t answer : {0,1,32,256,511,512,513,1024,2048,4096,8192,16384,24576,32768,32769,65536}) {
+            const bool ordinary=answer==512 || answer==1024 || answer==2048 || answer==4096;
+            const bool extra=answer==8192 || answer==16384 || answer==32768;
+            const uint32_t total=config.budget+answer;
+            const bool fits=total<uint32_t(config.ctx); // At least one token for the prompt.
+            assert(config.accepts(prompt,total)==(fits && (ordinary || (debug && extra))));
+            ++outputs;
+        }
+        assert(!config.accepts(prompt,UINT32_MAX));
+        assert(!config.accepts("",config.budget+512));
+        assert(!config.accepts(string(1,'\0')+prompt,config.budget+512));
+    };
+    for (int i=0; i<int(sizeof(models)/sizeof(models[0])); ++i) for (int ctx : {4096,8192,16384,32768,65536}) {
         for (const string mode : {"FULL","FULL_JOINT","QUICK","QUICK_JOINT"}) {
             const bool quick = mode.find("QUICK")==0, joint=mode.find("JOINT")!=string::npos;
             const bool decode=i==1 && ctx>=8192 && mode=="QUICK";
@@ -18,6 +32,7 @@ static void verify_policy() {
                 {"CB_SPARSE_DECODE_KEEP",decode?"4096":"0"},{"CB_SPARSE_FUSE",decode?"1":"0"},
                 {"CB_CODE_ANCHORS",decode?"1":"0"},{"CB_EFFORT","off"},
                 {"CB_NO_THINK","1"},{"CB_THINK_BUDGET","0"}};
+            if (!flag.empty()) base["CB_DEBUG_LIMITS"]=flag;
             if (quick) base["CB_SPARSE_KEEP"]=i==1 && ctx>=8192?"3584":"1536";
             if (decode) base["CB_SPARSE_DECODE_REFRESH"]="32";
             if (joint) base["CB_JOINT_VERIFY"]="0";
@@ -26,16 +41,44 @@ static void verify_policy() {
                 base["CB_ACCEL_LAYERS"]=to_string(m.layers);
                 base["CB_SAFE_HOST"]="1";
             }
+            const int max_ctx=debug || i<3 ? 65536 : i<8 ? 16384 : 4096;
+            if ((i>=7 && mode!="FULL") || ctx>max_ctx) {
+                try { parse(args,base); assert(false); } catch(const Invalid &) { ++rejected; }
+                continue;
+            }
             const auto direct=parse(args,base);
             assert(direct.mode==mode && direct.model==i && !direct.budget);
+            string off;
+            if (i==9 || i==10) {
+                const string prefix="<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n";
+                const string question="<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think></think>";
+                off=prefix+question;
+                assert(!direct.accepts(question,512));
+                assert(!direct.accepts(prefix+question+"\n",512));
+            } else if (i==5) off="<bos><|turn>user\nX<turn|>\n<|turn>model\n";
+            else if (i==6) off="<|ifm|im_start|>assistant\n<ifm|think>\n</ifm|think>\n";
+            else if (i==1) off="<|im_start|>assistant\n<think></think>";
+            else off="<|im_start|>assistant\n<think>\n\n</think>\n\n";
+            check_outputs(direct,off);
             ++accepted;
             auto invalid=[&](const Options &opt){
                 try { parse(args,opt); assert(false); } catch(const Invalid &){ ++rejected; }
             };
             for (const auto &pair : base) {
+                if (pair.first=="CB_DEBUG_LIMITS") continue; // Optional flag.
                 auto changed=base;
                 changed.erase(pair.first); invalid(changed);
                 changed[pair.first]=pair.second+"x"; invalid(changed);
+            }
+            for (const char *value : {"","2","-1","01","true"," 1","1 "}) {
+                Options bad=base; bad["CB_DEBUG_LIMITS"]=value; invalid(bad);
+            }
+            if (i>=8) {
+                for (auto n : {4096,8192,16384,32768}) {
+                    auto on=base;
+                    on["CB_EFFORT"]="on"; on["CB_NO_THINK"]="0"; on["CB_THINK_BUDGET"]=to_string(n);
+                    invalid(on);
+                }
             }
             for (const auto &pair : Options{{"CB_SPARSE",quick?"0":"1"},{"CB_JOINT",joint?"0":"1"},
                          {"CB_SPLIT","1,1"},{"CB_DECODE_ANCHORS","1"},{"CB_SPARSE_DECODE_KEEP",decode?"0":"4096"},
@@ -45,7 +88,7 @@ static void verify_policy() {
             for (string effort : {"on","low","medium","high"}) {
                 auto on=base; on["CB_EFFORT"]=effort;
                 on["CB_NO_THINK"]="0"; on["CB_THINK_BUDGET"]="2048";
-                if ((i==6)==(effort=="on")) { invalid(on); continue; }
+                if (i>=8 || (i==6)==(effort=="on")) { invalid(on); continue; }
                 const auto config=parse(args,on);
                 ++accepted;
                 string prompt;
@@ -58,16 +101,17 @@ static void verify_policy() {
                 if (i==5) assert(config.transition()=="\n<channel|>");
                 else if (i==6) assert(config.transition()=="\n</"+config.tag()+">\n");
                 else assert(config.transition()==(i==1 ? "</think>" : "\n</think>\n\n"));
-                for (int budget : {256,512,1024,4096,8192,16384}) {
+                for (int budget : {256,512,1024,2048,4096,8192,16384,24576,32768,32769,65536}) {
                     auto other=on;
                     other["CB_THINK_BUDGET"]=to_string(budget);
-                    if (budget<2048 || budget>8192 || budget>=ctx) invalid(other);
+                    const bool allowed=budget==2048 || budget==4096 || budget==8192 ||
+                                       (debug && (budget==16384 || budget==32768));
+                    if (!allowed || budget+512>=ctx) invalid(other);
                     else {
                         const auto larger=parse(args,other);
+                        assert(larger.budget==uint32_t(budget));
                         ++accepted;
-                        for (int answer : {512,1024,2048,4096}) {
-                            assert(larger.accepts(prompt,budget+answer)==(budget+answer<ctx));
-                        }
+                        check_outputs(larger,prompt);
                     }
                 }
                 assert(!config.accepts(prompt,0) && !config.accepts(prompt,4097));
@@ -78,13 +122,23 @@ static void verify_policy() {
                 auto cpu=base;
                 cpu.erase("CB_ACCEL_LAYERS");cpu.erase("CB_SAFE_HOST");
                 args[4]="128";args[5]="64";args[6]="4";
+                if (i>=7) { invalid(cpu); continue; }
                 assert(parse(args,cpu).model==i);++accepted;
-                args[3]="32768"; cpu["CB_CONTEXT"]="32768";invalid(cpu);
+                args[3]="49152"; cpu["CB_CONTEXT"]="49152";invalid(cpu);
             }
         }
     }
-    char entry[]="CB_MODE=FULL";
+    std::printf("policy CB_DEBUG_LIMITS=%s: %d valid, %d rejected configurations, %d output checks\n",
+                flag.empty()?"unset":flag.c_str(),accepted,rejected,outputs);
+}
+
+static void verify_policy() {
+    using namespace cb_policy;
+    for (const char *flag : {"","0","1"}) verify_policy_limits(flag);
+    char entry[]="CB_DEBUG_LIMITS=1";
     char *env[]={entry,entry,nullptr};
-    try { collect(env); assert(false); } catch(const Invalid &) { ++rejected; }
-    std::printf("policy: %d valid and %d rejected configurations\n",accepted,rejected);
+    try { collect(env); assert(false); } catch(const Invalid &) {}
+    char missing[]="CB_DEBUG_LIMITS=";
+    char *bad[]={missing,nullptr};
+    try { collect(bad); assert(false); } catch(const Invalid &) {}
 }

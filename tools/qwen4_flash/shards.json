@@ -1,0 +1,26 @@
+[
+  {
+    "type": "file",
+    "oid": "b917d28abf2c83a69aae918fee3fd9ff813b3fb6",
+    "size": 9752076384,
+    "lfs": {
+      "oid": "4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee",
+      "size": 9752076384,
+      "pointerSize": 135
+    },
+    "xetHash": "fa044d4bcf639e48711a706a742d03b1b6cea05f262b92975ddb5d1e56429c0f",
+    "path": "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf"
+  },
+  {
+    "type": "file",
+    "oid": "d07a191ed24f98cdb0e28a92d46696ef5ffbcfa3",
+    "size": 11520258240,
+    "lfs": {
+      "oid": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+      "size": 11520258240,
+      "pointerSize": 136
+    },
+    "xetHash": "9d2e275bfd591de4bf51adaa908c8c90977877d1fa88918c3b2ebcb648e9aae5",
+    "path": "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf"
+  }
+]

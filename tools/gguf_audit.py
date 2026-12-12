@@ -15,7 +15,7 @@ class Layout(NamedTuple):
     name: str
     elements: int
     block_bytes: int
-    value_bits: int
+    value_bits: int | None
 
 
 # Type identifiers and block structs in native/attention/ggml/{include/ggml.h,src/ggml-common.h}.
@@ -26,9 +26,23 @@ LAYOUTS = {
     1: Layout("F16", 1, 2, 16),
     2: Layout("Q4_0", 32, 18, 4),
     8: Layout("Q8_0", 32, 34, 8),
+    10: Layout("Q2_K", 256, 84, 2),
+    11: Layout("Q3_K", 256, 110, 3),
     12: Layout("Q4_K", 256, 144, 4),
     13: Layout("Q5_K", 256, 176, 5),
     14: Layout("Q6_K", 256, 210, 6),
+    # IQ formats encode groups of values by index. Their nominal bit count is
+    # not a physical field width. Report actual payload without inferring overhead.
+    16: Layout("IQ2_XXS", 256, 66, None),
+    17: Layout("IQ2_XS", 256, 74, None),
+    18: Layout("IQ3_XXS", 256, 98, None),
+    19: Layout("IQ1_S", 256, 50, None),
+    20: Layout("IQ4_NL", 32, 18, None),
+    21: Layout("IQ3_S", 256, 110, None),
+    22: Layout("IQ2_S", 256, 82, None),
+    23: Layout("IQ4_XS", 256, 136, None),
+    27: Layout("I64", 1, 8, 64),
+    29: Layout("IQ1_M", 256, 56, None),
     30: Layout("BF16", 1, 2, 16),
 }
 SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f",
@@ -168,7 +182,10 @@ def inspect(reader: Reader, context: int | None, details: bool) -> dict:
         group["tensors"] += 1
         group["parameters"] += n
         group["payload_bytes"] += size
-        group["block_overhead_bytes"] += size - n * layout.value_bits // 8
+        if layout.value_bits is None:
+            group["block_overhead_bytes"] = None
+        else:
+            group["block_overhead_bytes"] += size - n * layout.value_bits // 8
 
     header = reader.stream.tell()
     if padded(header) + cursor != reader.size:
@@ -181,7 +198,8 @@ def inspect(reader: Reader, context: int | None, details: bool) -> dict:
         "tensors": count, "parameters": parameters, "file_bytes": reader.size,
         "header_bytes": header, "header_padding_bytes": padded(header) - header,
         "tensor_padding_bytes": cursor - payload, "payload_bytes": payload,
-        "block_overhead_bytes": sum(g["block_overhead_bytes"] for g in groups.values()),
+        "block_overhead_bytes": (sum(g["block_overhead_bytes"] for g in groups.values())
+                                 if all(g["value_bits"] is not None for g in groups.values()) else None),
         "file_bits_per_parameter": reader.size * 8 / parameters,
         "payload_bits_per_parameter": payload * 8 / parameters,
         "by_type": groups,

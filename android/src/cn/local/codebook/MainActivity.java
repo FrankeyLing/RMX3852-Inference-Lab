@@ -23,8 +23,13 @@ public final class MainActivity extends Activity {
     int model=0;
     private static final String TITLE="本地对话";
     private ChatStore chats;
+    private DevicePanel devicePanel;
+    private boolean visible;
     private Engine.Mode mode=Engine.Mode.FULL;
     private AlertDialog settingsDialog;
+    private AlertDialog passwordDialog;
+    private DebugAccess debugAccess;
+    private boolean debugLimits;
     private boolean cpu,thinking;
     private int budget=ChatStore.DEFAULT_BUDGET;
     private String effort="on";
@@ -96,10 +101,10 @@ public final class MainActivity extends Activity {
         return rows;
     }
     void use(ChatStore.Options options){
-        if(model!=options.model||window!=options.window||mode!=options.mode||cpu!=options.cpu||
+        if(model!=options.model||window!=options.window||mode!=options.mode||cpu!=options.cpu||debugLimits!=options.debug||
                 thinking!=options.thinking||budget!=options.budget||!effort.equals(options.effort))engine.releaseIdle();
         model=options.model;window=options.window;max=options.limit;mode=options.mode;cpu=options.cpu;
-        thinking=options.thinking;budget=options.budget;effort=options.effort;
+        thinking=options.thinking;budget=options.budget;effort=options.effort;debugLimits=options.debug;
         models=new ModelStore(this,model);
     }
     void availableModel(int preferred){
@@ -110,7 +115,7 @@ public final class MainActivity extends Activity {
                 if(ModelStore.isModel(i)&&new ModelStore(this,i).ready()){choice=i;break;}
             }
         }
-        use(chats.options(choice));
+        use(chats.options(choice,debugLimits));
     }
     void newConversation(){
         if(busy)return;
@@ -125,6 +130,8 @@ public final class MainActivity extends Activity {
         loading.setGravity(Gravity.CENTER);loading.setBackgroundColor(BG);setContentView(loading);
         jobs.execute(()->{
             try{
+                try{debugAccess=DebugAccess.read(getAssets().open("limits.bin"));}
+                catch(IOException unavailable){debugAccess=null;}
                 ChatStore db=ChatStore.open(getSharedPreferences(ChatStore.FILE,MODE_PRIVATE),MainActivity::readOld);
                 long last=db.last();
                 JSONArray restored=new JSONArray(db.turns(last));
@@ -156,7 +163,7 @@ public final class MainActivity extends Activity {
             ArrayList<String> errors=new ArrayList<>();
             for(ModelStore entry:waiting){
                 if(destroyed)return;
-                String name=ModelStore.TITLES[entry.index];
+                String name=ModelStore.label(entry.index);
                 try{entry.verifyStaged(n->progress(name,n));}
                 catch(Exception e){errors.add(name+"　"+errorText(e));}
             }
@@ -190,6 +197,8 @@ public final class MainActivity extends Activity {
         archive=action("历史","历史记录",14,v->history());bar.addView(archive,params(48,46));
         addChat=action("＋","新对话",24,v->newConversation());
         addChat.setBackground(shape(GRAY,12,0));bar.addView(addChat,params(40,40));bar.setMinimumHeight(dp(58));root.addView(bar,params(F,W));
+        devicePanel=new DevicePanel(this);
+        if(visible)devicePanel.start();
         scroll=new ScrollView(this);scroll.setVerticalScrollBarEnabled(false);scroll.setFillViewport(true);scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
         body=box(false);pad(body,16,5,16,8);scroll.addView(body,new ScrollView.LayoutParams(F,W));
         root.addView(scroll,new LinearLayout.LayoutParams(F,0,1));
@@ -198,6 +207,7 @@ public final class MainActivity extends Activity {
         composer=box(false);composer.setBackground(shape(WHITE,20,0xffcddbd5));pad(composer,12,6,10,9);
         pictureStrip=box(false);composer.addView(pictureStrip,params(F,W));
         input=new EditText(this);input.setBackground(null);input.setTextColor(INK);input.setTextSize(16);
+        input.setOnFocusChangeListener((v,hasFocus)->{if(hasFocus)devicePanel.compact();});
         input.setTextIsSelectable(false);input.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         input.setGravity(Gravity.TOP|Gravity.START);input.setHint("描述需求，或粘贴一段代码…");input.setHintTextColor(0xff748780);
         input.setSaveEnabled(false);input.setMinLines(2);input.setMaxLines(7);input.setVerticalScrollBarEnabled(true);
@@ -221,8 +231,10 @@ public final class MainActivity extends Activity {
         photo.setVisibility(model==ModelStore.QWEN4?View.VISIBLE:View.GONE);photo.setEnabled(!busy);
         input.setHint(model==ModelStore.QWEN4?"输入问题，或添加一至三张图片…":"输入问题，或添加本机文本文件…");
         updatePictures();
-        status.setText(importing?"正在准备模型":busy?"正在本机运行…":ok?(engine.loaded()?"●  已载入  ·  ":"●  本机就绪  ·  ")+String.format(Locale.CHINA,"%,d",window):"等待导入");
-        limit.setText(ModelStore.TITLES[model]+"  ·  正文 "+max+"  ▾");
+        String label=importing?"正在准备模型":busy?"正在本机运行…":ok?(engine.loaded()?"●  已载入  ·  ":"●  本机就绪  ·  ")+String.format(Locale.CHINA,"%,d",window):"等待导入";
+        status.setText(debugLimits?"调试  ·  "+label.replace("●  ",""):label);
+        status.setTextColor(debugLimits?0xff954617:GREEN);
+        limit.setText(ModelStore.label(model)+"  ·  正文 "+max+"  ▾");
         addChat.setEnabled(!busy);archive.setEnabled(!busy);limit.setEnabled(!busy);
         archive.setAlpha(busy?.45f:1);addChat.setAlpha(busy?.45f:1);
         submit.setText(busy?"■":"↑");submit.setTextSize(busy?17:25);submit.setContentDescription(busy?"停止生成":"发送");
@@ -466,7 +478,7 @@ public final class MainActivity extends Activity {
         if(q.isEmpty()){toast("请先输入问题");return;}
         if(!pictures.isEmpty()&&model!=ModelStore.QWEN4){toast("请切换到 Qwen3.5-4B 后发送图片。");return;}
         final ChatStore.Options request;
-        try{request=new ChatStore.Options(model,window,max,mode,cpu,thinking,budget,effort);}
+        try{request=new ChatStore.Options(model,window,max,mode,cpu,thinking,budget,effort,debugLimits);}
         catch(IllegalArgumentException e){toast(e.getMessage());return;}
         final List<File> images=new ArrayList<>();
         if(model==ModelStore.QWEN4)for(Pictures p:pictures)images.add(p.file);
@@ -488,7 +500,7 @@ public final class MainActivity extends Activity {
         jobs.execute(()->{
             try{
                 Engine.Output output=engine.generate(version,models.file(),request.model,request.window,request.mode,request.cpu,
-                        projector,images,turns,q,request.limit,reply.budget,request.nativeEffort(),reply);
+                        projector,images,turns,q,request.limit,reply.budget,request.nativeEffort(),reply,request.debug);
                 String perf=engine.stats()+(source.isEmpty()?"":"\n已按行号或关键词选取片段");
                 post(()->finishTurn(q,output,perf,source,query,reply.budget));
             }catch(Exception ex){
@@ -582,6 +594,13 @@ public final class MainActivity extends Activity {
         final TextView description=text("",13,MUTED,false),remaining=text("",13,GREEN,false),
                 thinkingInfo=text("",13,MUTED,false),visual=text("",13,MUTED,false);
         final ChatStore.Options[] pending=new ChatStore.Options[ModelStore.COUNT];
+        final Switch unlocked=new Switch(MainActivity.this);
+        final TextView experimentNote=text("",12,MUTED,false);
+        final LinearLayout experiment=box(false);
+        final LimitSlider windowSlider=new LimitSlider(MainActivity.this,"上下文窗口",Engine.windows(model,true),this::refresh);
+        final LimitSlider answerSlider=new LimitSlider(MainActivity.this,"正文上限",ChatStore.answers(true),this::refresh);
+        final LimitSlider thoughtSlider=new LimitSlider(MainActivity.this,"思考上限",ChatStore.budgets(true),this::refresh);
+        boolean extended=debugLimits;
         final boolean compact=getResources().getConfiguration().screenWidthDp<380||
                 getResources().getConfiguration().fontScale>1.1f;
         int active=model;
@@ -605,14 +624,84 @@ public final class MainActivity extends Activity {
             group.clearCheck();group.removeAllViews();
             for(int n:values)radio(group,offset+n,offset==CONTEXT?String.format(Locale.CHINA,"%,d",n):String.valueOf(n),horizontal);
         }
+        void styleSwitch(){
+            unlocked.setChecked(extended);
+            unlocked.setEnabled(debugAccess!=null);
+            experiment.setBackground(shape(extended?0xfffff4e7:0xfff2f7f5,14,extended?0xfff4d9b8:LINE));
+            experimentNote.setTextColor(extended?0xff874511:MUTED);
+            experimentNote.setText(debugAccess==null?"此安装包未配置调试密码。":extended?
+                    "已解锁扩展档位。超长窗口可能耗尽内存，推理进程可能退出。关闭后会恢复普通设置。":
+                    "输入密码可扩展上下文、正文和思考档位。");
+        }
+        void switchLimits(boolean enable){
+            Arrays.fill(pending,null);
+            extended=enable;styleSwitch();load(active);
+        }
+        void unlock(){
+            if(passwordDialog!=null||destroyed||debugAccess==null)return;
+            LinearLayout fields=box(false);pad(fields,22,14,22,4);
+            EditText entry=new EditText(MainActivity.this);
+            entry.setHint("输入调试密码");entry.setTextSize(16);entry.setSingleLine(true);
+            entry.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            entry.setSaveEnabled(false);entry.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+            entry.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE|
+                    android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+            entry.setBackground(shape(0xfff2f7f5,12,LINE));pad(entry,13,12,13,12);
+            fields.addView(entry,params(F,W));space(fields,9);
+            TextView hint=text("保存设置后生效。本次打开应用期间有效。",13,MUTED,false);
+            fields.addView(hint,params(F,W));
+            AlertDialog prompt=new AlertDialog.Builder(MainActivity.this).setTitle("启用调试模式")
+                    .setView(fields).setPositiveButton("解锁",null).setNegativeButton("取消",null).create();
+            passwordDialog=prompt;
+            prompt.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            prompt.setOnDismissListener(d->{entry.getText().clear();if(passwordDialog==prompt)passwordDialog=null;});
+            prompt.show();
+            Button submit=prompt.getButton(AlertDialog.BUTTON_POSITIVE);
+            submit.setOnClickListener(v->{
+                if(!submit.isEnabled()||destroyed||!prompt.isShowing())return;
+                Editable s=entry.getText();
+                if(s.length()==0||s.length()>256){hint.setTextColor(0xff9b4817);hint.setText("请输入有效的调试密码。");return;}
+                char[] chars=new char[s.length()];s.getChars(0,s.length(),chars,0);
+                entry.getText().clear();entry.setEnabled(false);submit.setEnabled(false);
+                jobs.execute(()->{
+                    boolean accepted=false;
+                    try{accepted=debugAccess.accepts(chars);}catch(java.security.GeneralSecurityException ignored){}
+                    final boolean ok=accepted;
+                    post(()->{
+                        if(passwordDialog!=prompt||!prompt.isShowing()||settingsDialog==null||!settingsDialog.isShowing())return;
+                        if(ok){prompt.dismiss();switchLimits(true);}
+                        else{
+                            submit.setEnabled(true);entry.setEnabled(true);entry.requestFocus();
+                            hint.setTextColor(0xff9b4817);hint.setText("密码不正确，请重新输入。");
+                        }
+                    });
+                });
+            });
+            entry.setOnEditorActionListener((v,id,event)->{
+                if(id!=android.view.inputmethod.EditorInfo.IME_ACTION_DONE)return false;
+                submit.performClick();return true;
+            });
+            entry.requestFocus();
+            prompt.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        }
         SettingsPanel(){
             pad(column,18,2,18,12);
+            pad(experiment,14,2,14,11);
+            unlocked.setText("调试模式");unlocked.setTextColor(INK);unlocked.setTextSize(15);
+            unlocked.setMinHeight(dp(46));unlocked.setSaveEnabled(false);
+            experiment.addView(unlocked,params(F,W));experiment.addView(experimentNote,params(F,W));
+            styleSwitch();
+            unlocked.setOnClickListener(v->{
+                unlocked.setChecked(extended);
+                if(extended)switchLimits(false);else unlock();
+            });
+            column.addView(experiment,params(F,W));
             section("选择模型");
             for(int i=0;i<ModelStore.COUNT;i++){
                 if(!ModelStore.isModel(i))continue;
                 boolean ready=new ModelStore(MainActivity.this,i).ready();
                 String note=!ready?"  ·  待导入":i==ModelStore.QWEN4?"  ·  支持图片":"";
-                RadioButton item=radio(modelsGroup,100+i,ModelStore.TITLES[i]+note,false);
+                RadioButton item=radio(modelsGroup,100+i,ModelStore.label(i)+note,false);
                 item.setEnabled(ready||i==model);
             }
             modelsGroup.check(100+model);column.addView(modelsGroup,params(F,W));
@@ -627,9 +716,10 @@ public final class MainActivity extends Activity {
             description.setBackground(shape(PALE,12,0));pad(description,12,9,12,9);
             column.addView(description,params(F,W));
             section("上下文窗口");
-            column.addView(windows,params(F,W));
+            column.addView(windows,params(F,W));column.addView(windowSlider,params(F,W));
             section("正文上限（词元）");
-            numbers(limits,ANSWER,new int[]{512,1024,2048,4096});column.addView(limits,params(F,W));
+            numbers(limits,ANSWER,ChatStore.answers(false));column.addView(limits,params(F,W));
+            column.addView(answerSlider,params(F,W));space(column,5);
             column.addView(remaining,params(F,W));
             space(column,4);checkBox(think,"思考模式");
             levels.setOrientation(LinearLayout.HORIZONTAL);
@@ -637,7 +727,8 @@ public final class MainActivity extends Activity {
             column.addView(levelTitle,params(F,W));column.addView(levels,params(F,W));
             pad(levelHint,0,0,0,9);column.addView(levelHint,params(F,W));
             column.addView(budgetTitle,params(F,W));
-            numbers(budgets,BUDGET,new int[]{ChatStore.DEFAULT_BUDGET,4096,8192});column.addView(budgets,params(F,W));
+            numbers(budgets,BUDGET,ChatStore.budgets(false));column.addView(budgets,params(F,W));
+            column.addView(thoughtSlider,params(F,W));space(column,4);
             column.addView(thinkingInfo,params(F,W));
             space(column,10);column.addView(visual,params(F,W));
             column.addView(text("模型会把文字拆成小段，每段叫一个词元。输入越长，首次读取就越慢。闲置五分钟后，应用会释放推理内存。",13,MUTED,false));
@@ -665,12 +756,18 @@ public final class MainActivity extends Activity {
             load(model);
         }
         void load(int id){
-            ChatStore.Options options=pending[id]==null?chats.options(id):pending[id];
+            ChatStore.Options options=pending[id]==null?chats.options(id,extended):pending[id];
             changing=true;
             try{
                 active=id;
-                numbers(windows,CONTEXT,Engine.windows(id));windows.check(CONTEXT+options.window);
-                limits.check(ANSWER+options.limit);budgets.check(BUDGET+options.budget);
+                windows.setVisibility(extended?View.GONE:View.VISIBLE);limits.setVisibility(windows.getVisibility());
+                windowSlider.setVisibility(extended?View.VISIBLE:View.GONE);answerSlider.setVisibility(windowSlider.getVisibility());
+                if(extended){
+                    windowSlider.select(options.window);answerSlider.select(options.limit);thoughtSlider.select(options.budget);
+                }else{
+                    numbers(windows,CONTEXT,Engine.windows(id));windows.check(CONTEXT+options.window);
+                    limits.check(ANSWER+options.limit);budgets.check(BUDGET+options.budget);
+                }
                 levels.check("low".equals(options.effort)?LOW:"medium".equals(options.effort)?MEDIUM:HIGH);
                 attention.check(options.mode.sparse?QUICK:FULL);
                 dual.setChecked(options.mode.joint);compatible.setChecked(options.cpu);
@@ -688,53 +785,58 @@ public final class MainActivity extends Activity {
                 boolean supported=ChatStore.supportsCpu(active);
                 compatible.setVisibility(supported?View.VISIBLE:View.GONE);
                 if(!supported)compatible.setChecked(false);
-                boolean locked=compatible.isChecked();
+                boolean fixed=Engine.fixedPlan(active);
+                boolean locked=fixed||compatible.isChecked();
                 if(locked){attention.check(FULL);dual.setChecked(false);}
                 for(int i=0;i<attention.getChildCount();i++)attention.getChildAt(i).setEnabled(!locked);
                 dual.setEnabled(!locked);
                 boolean quick=attention.getCheckedRadioButtonId()==QUICK;
-                String note=locked?"兼容模式使用完整注意力，由中央处理器单独计算。":
+                String note=fixed?"此量化版本使用单设备完整注意力，启用 Hexagon 加速。":
+                    locked?"兼容模式使用完整注意力，由中央处理器单独计算。":
                     quick?"短输入使用常规计算。速读会读入全部词元，但只关注部分历史，可能漏掉相隔较远的细节。":
                     "模型会使用完整注意力。";
                 if(dual.isChecked())note+="输入足够长时，应用会按需启用双设备计算。";
                 description.setText(note);
-                int size=windows.getCheckedRadioButtonId()-CONTEXT;
-                if(!Engine.validWindow(active,size))return;
-                int limit=limits.getCheckedRadioButtonId()-ANSWER;
-                int amount=budgets.getCheckedRadioButtonId()-BUDGET;
-                if(!ChatStore.validLimit(limit)||!ChatStore.validBudget(amount))return;
+                int size=extended?windowSlider.selected():windows.getCheckedRadioButtonId()-CONTEXT;
+                if(!Engine.validWindow(active,size,extended))return;
+                int limit=extended?answerSlider.selected():limits.getCheckedRadioButtonId()-ANSWER;
+                int amount=extended?thoughtSlider.selected():budgets.getCheckedRadioButtonId()-BUDGET;
+                if(!ChatStore.validLimit(limit,extended)||!ChatStore.validBudget(amount,extended))return;
                 boolean available=Engine.supportsThinking(active);
                 if(!available)think.setChecked(false);
                 think.setEnabled(available);
-                int startWindow=ChatStore.minimumWindow(active,limit,ChatStore.DEFAULT_BUDGET);
+                int startWindow=available?ChatStore.minimumWindow(active,limit,ChatStore.DEFAULT_BUDGET,extended):size;
                 String blocked=String.format(Locale.CHINA,
                         "开启思考至少需要 %,d 个词元的窗口。请扩大窗口或降低正文上限。",startWindow);
-                if(think.isChecked()&&size<startWindow){
+                if(!extended&&think.isChecked()&&size<startWindow){
                     think.setChecked(false);
                     toast(blocked);
-                }else if(think.isChecked()&&ChatStore.totalOutput(limit,amount)>=size){
+                }else if(!extended&&think.isChecked()&&ChatStore.totalOutput(limit,amount)>=size){
                     // A larger budget may have been saved before the window was shortened with thinking off.
                     amount=ChatStore.DEFAULT_BUDGET;
                     budgets.check(BUDGET+amount);
                     toast("原思考上限超出当前窗口，已选用 2,048 个词元。");
                 }
                 int reserved=think.isChecked()?amount:0;
-                int total=ChatStore.totalOutput(limit,reserved);
-                int minimum=ChatStore.minimumWindow(active,limit,reserved);
-                for(int i=0;i<windows.getChildCount();i++){
+                int total=ChatStore.totalOutput(limit,reserved,extended);
+                int minimum=total>=65536?0:ChatStore.minimumWindow(active,limit,reserved,extended);
+                for(int i=0;!extended&&i<windows.getChildCount();i++){
                     View item=windows.getChildAt(i);item.setEnabled(item.getId()-CONTEXT>=minimum);
                 }
-                for(int i=0;i<limits.getChildCount();i++){
+                for(int i=0;!extended&&i<limits.getChildCount();i++){
                     View item=limits.getChildAt(i);item.setEnabled(ChatStore.totalOutput(item.getId()-ANSWER,reserved)<size);
                 }
-                for(int i=0;i<budgets.getChildCount();i++){
+                for(int i=0;!extended&&i<budgets.getChildCount();i++){
                     View item=budgets.getChildAt(i);item.setEnabled(ChatStore.totalOutput(limit,item.getId()-BUDGET)<size);
                 }
-                remaining.setText(String.format(Locale.CHINA,
+                remaining.setTextColor(total>=size?0xff9b4817:GREEN);
+                remaining.setText(total>=size?(minimum==0?"输出占满最大窗口，请降低正文或思考上限。":
+                        String.format(Locale.CHINA,"请把窗口调到至少 %,d 个词元，或降低输出上限。",minimum)):String.format(Locale.CHINA,
                         "当前设置至少需要 %,d 个词元的窗口。预留 %,d 个词元用于输出后，输入可用 %,d 个词元，包含对话、附件和格式标记。",
                         minimum,total,size-total));
-                budgets.setVisibility(think.isChecked()?View.VISIBLE:View.GONE);
-                budgetTitle.setVisibility(budgets.getVisibility());
+                budgets.setVisibility(think.isChecked()&&!extended?View.VISIBLE:View.GONE);
+                thoughtSlider.setVisibility(think.isChecked()&&extended?View.VISIBLE:View.GONE);
+                budgetTitle.setVisibility(think.isChecked()?View.VISIBLE:View.GONE);
                 int levelVisibility=think.isChecked()&&active==ModelStore.HORIZON?View.VISIBLE:View.GONE;
                 levels.setVisibility(levelVisibility);levelTitle.setVisibility(levelVisibility);levelHint.setVisibility(levelVisibility);
                 thinkingInfo.setText(!available?"此模型不支持思考模式。":size<startWindow?blocked:!think.isChecked()?
@@ -749,6 +851,9 @@ public final class MainActivity extends Activity {
             if(active==ModelStore.HORIZON&&level!=LOW&&level!=MEDIUM&&level!=HIGH)
                 throw new IllegalArgumentException("请选择思考强度。");
             String effort=active!=ModelStore.HORIZON?"on":level==LOW?"low":level==MEDIUM?"medium":"high";
+            if(extended)return new ChatStore.Options(active,windowSlider.selected(),answerSlider.selected(),
+                    ChatStore.mode(option==QUICK,dual.isChecked()),compatible.isChecked(),think.isChecked(),
+                    thoughtSlider.selected(),effort,true);
             return new ChatStore.Options(active,windows.getCheckedRadioButtonId()-CONTEXT,
                     limits.getCheckedRadioButtonId()-ANSWER,ChatStore.mode(option==QUICK,dual.isChecked()),
                     compatible.isChecked(),think.isChecked(),budgets.getCheckedRadioButtonId()-BUDGET,effort);
@@ -774,7 +879,12 @@ public final class MainActivity extends Activity {
             }catch(Exception e){toast("无法打开许可文件");}
         });
         AlertDialog dialog=b.show();settingsDialog=dialog;
-        dialog.setOnDismissListener(d->{if(settingsDialog==dialog)settingsDialog=null;});
+        dialog.setOnDismissListener(d->{
+            if(settingsDialog==dialog){
+                settingsDialog=null;
+                if(passwordDialog!=null)passwordDialog.dismiss();
+            }
+        });
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             if(busy||destroyed||!dialog.isShowing())return;
             try{
@@ -920,7 +1030,18 @@ public final class MainActivity extends Activity {
         });
     }
     @Override public void onTrimMemory(int level){super.onTrimMemory(level);if(level>=TRIM_MEMORY_BACKGROUND&&!busy)engine.releaseIdle();}
+    @Override protected void onStart(){
+        super.onStart();visible=true;
+        if(devicePanel!=null)devicePanel.start();
+    }
+    @Override protected void onStop(){
+        visible=false;if(devicePanel!=null)devicePanel.stop();
+        super.onStop();
+    }
     @Override protected void onDestroy(){
+        if(passwordDialog!=null)passwordDialog.dismiss();
+        if(settingsDialog!=null)settingsDialog.dismiss();
+        if(devicePanel!=null)devicePanel.close();
         destroyed=true;engine.cancel();jobs.shutdownNow();main.removeCallbacksAndMessages(null);
         Pictures.discard(pictures);super.onDestroy();
     }

@@ -56,6 +56,15 @@ class AuditTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
             audit(self.path, expect_sha256="0" * 64)
 
+    def test_indexed_and_three_bit_blocks(self):
+        for kind,size in [(10,84),(11,110),(16,66),(17,74),(18,98),(19,50),(20,144),
+                          (21,110),(22,82),(23,136),(27,2048),(29,56)]:
+            with self.subTest(kind=kind):
+                self.path.write_bytes(model([("a",[256],kind,0)],size + (-size) % 32))
+                result = audit(self.path)
+                self.assertEqual(result["payload_bytes"],size)
+                self.assertEqual(result["block_overhead_bytes"] is None,kind not in (10,11,27))
+
     def test_qwen_cache_is_separate(self):
         metadata = [("block_count", 32), ("full_attention_interval", 4), ("attention.head_count_kv", 4),
                     ("attention.key_length", 256), ("attention.value_length", 256)]

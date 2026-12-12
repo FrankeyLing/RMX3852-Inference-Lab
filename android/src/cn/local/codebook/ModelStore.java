@@ -12,15 +12,18 @@ import java.security.MessageDigest;
 public final class ModelStore {
     interface Progress { void update(int percent); }
 
-    static final int QWEN_SMALL=2, QWEN4=3, QWEN9=4, GEMMA=5, HORIZON=6, PROJECTOR=7;
+    // Language model ids are stored in conversations. Keep the projection file
+    // last: its validation record is keyed by digest, not by catalog position.
+    static final int QWEN_SMALL=2, QWEN4=3, QWEN9=4, GEMMA=5, HORIZON=6, QWEN9_Q3=7, QWEN27=8, V3=9, PREVIEW=10, PROJECTOR=11;
     static final int COUNT=PROJECTOR;
     static final String[] TITLES={"MiniCPM5-2B","LFM3-1.7B","Qwen3.5-0.8B",
-        "Qwen3.5-4B","Qwen3.5-9B","Gemma-4-E4B-it","K2-Horizon-7B","Qwen3.5-4B 图片识别组件"};
+        "Qwen3.5-4B","Qwen3.5-9B","Gemma-4-E4B-it","K2-Horizon-7B","Qwen3.5-9B","Qwen3.8-27B","Qwen4-9B-A3B v3","Qwen4-9B Preview · 重建","Qwen3.5-4B 图片识别组件"};
     static final String[] FILES={"MiniCPM5-2B-Q4_K_M.gguf","LFM3-1.7B-Q4_K_M.gguf","Qwen3.5-0.8B-Q4_0.gguf",
         "Qwen3.5-4B-Q4_K_M.gguf","Qwen3.5-9B-Q4_K_M.gguf","gemma-4-E4B-it-Q4_K_M.gguf",
-        "K2-Horizon-7B-Q4_K_M.gguf","mmproj-Qwen3.5-4B-F16.gguf"};
+        "K2-Horizon-7B-Q4_K_M.gguf","Qwen3.5-9B-Q3_K_M.gguf","Qwen3.8-27B-UD-IQ2_XXS.gguf","Qwen4-9B-A3B-v3-Q3_K_M.gguf",
+        "Qwen4-9B-Preview-Q3_K_M.gguf","mmproj-Qwen3.5-4B-F16.gguf"};
     static final long[] SIZES={1561318368L,1099627808L,563036064L,
-        2740937888L,5680522464L,4977171584L,5592217984L,672423616L};
+        2740937888L,5680522464L,4977171584L,5592217984L,4673643744L,7206043648L,4554687616L,4554653120L,672423616L};
     static final String[] HASHES={
         "ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd",
         "3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4",
@@ -29,6 +32,10 @@ public final class ModelStore {
         "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8",
         "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87",
         "eb89c15a0ae9712be2ee462bf43802de14200f20f93b73da6eb68c2ebdd28e4e",
+        "8fed90306e4f019e2bf35f3766470b7bc59ea1a9dae00f5ceb20b43cb5514393",
+        "f51f7340110329e897623338c9458544a88a76bfbc360808c847b8d8d0277a6c",
+        "b9f1c8a464830004678bd7a3e6d87b0881f868803c452fdbd2d5859b904a7373",
+        "6666af802e8301036f3d66ddd3cb1ddc6d4807e787c30404a9629d8d3a49171d",
         "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864"};
     static {
         if(TITLES.length!=FILES.length||FILES.length!=SIZES.length||SIZES.length!=HASHES.length||
@@ -36,6 +43,8 @@ public final class ModelStore {
         for(int i=0;i<FILES.length;i++){
             if(SIZES[i]<=0||!FILES[i].matches("[A-Za-z0-9._+-]+[.]gguf")||!HASHES[i].matches("[a-f0-9]{64}"))
                 throw new IllegalStateException("模型清单有误。"+TITLES[i]);
+            if(isModel(i)&&!FILES[i].endsWith("-"+quantization(i)+".gguf"))
+                throw new IllegalStateException("模型文件名与量化格式不符。"+FILES[i]);
             for(int j=0;j<i;j++)if(FILES[i].equals(FILES[j])||HASHES[i].equals(HASHES[j]))
                 throw new IllegalStateException("模型清单中出现重复文件。");
         }
@@ -43,7 +52,17 @@ public final class ModelStore {
     static boolean listed(int i){return i>=0&&i<FILES.length&&SIZES[i]>0;}
     static boolean isModel(int i){return listed(i)&&i<COUNT;}
     static boolean general(int i){return i>=QWEN4&&i<COUNT;}
-    static boolean qwen(int i){return i==QWEN_SMALL||i==QWEN4||i==QWEN9;}
+    static boolean qwen9(int i){return i==QWEN9||i==QWEN9_Q3;}
+    static boolean fourth(int i){return i==V3||i==PREVIEW;}
+    static boolean qwen(int i){return i==QWEN_SMALL||i==QWEN4||qwen9(i)||i==QWEN27||fourth(i);}
+    static String quantization(int i){
+        if(!isModel(i))throw new IllegalArgumentException("模型编号无效。");
+        if(i==QWEN27)return "UD-IQ2_XXS";
+        return i==QWEN_SMALL?"Q4_0":(i==QWEN9_Q3||fourth(i))?"Q3_K_M":"Q4_K_M";
+    }
+    static String label(int i){
+        return qwen9(i)||i==QWEN27||fourth(i)?TITLES[i]+" · "+quantization(i):TITLES[i];
+    }
     static boolean supports(int i,boolean general){
         return isModel(i)&&(general?general(i):i<QWEN4);
     }

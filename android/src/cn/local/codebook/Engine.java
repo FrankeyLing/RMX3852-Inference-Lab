@@ -35,12 +35,24 @@ public final class Engine {
             return cpu?"兼容模式 · 中央处理器":layers>0?"Hexagon 加速 "+layers+" 层":"骁龙 Hexagon 加速";
         }
     }
+    static boolean fixedPlan(int model){return model==ModelStore.QWEN9_Q3||model==ModelStore.QWEN27||ModelStore.fourth(model);}
+    static void checkMode(int model,Mode mode,boolean cpu){
+        if(!ModelStore.isModel(model)||mode==null)throw new IllegalArgumentException("模型或计算方式无效。");
+        if(fixedPlan(model)&&(mode!=Mode.FULL||cpu))
+            throw new IllegalArgumentException("此版本仅支持单设备完整注意力和 Hexagon 加速。");
+        if(cpu&&(!ModelStore.general(model)||mode!=Mode.FULL))
+            throw new IllegalArgumentException("兼容模式只能使用完整注意力和单设备。");
+    }
     static Plan plan(int model,Mode mode,boolean cpu){
-        if(!ModelStore.isModel(model)||mode==null||cpu&&(!ModelStore.general(model)||mode!=Mode.FULL))throw new IllegalArgumentException("此模型不支持所选计算方式。");
+        checkMode(model,mode,cpu);
         if(cpu)return new Plan(128,64,4,0,false,true);
         switch(model){
             case ModelStore.QWEN4: return new Plan(512,256,5,0,false,false);
-            case ModelStore.QWEN9: return new Plan(256,128,5,QWEN9_LAYERS,true,false);
+            case ModelStore.QWEN9:
+            case ModelStore.QWEN9_Q3: return new Plan(256,128,5,QWEN9_LAYERS,true,false);
+            case ModelStore.PREVIEW:
+            case ModelStore.V3: return new Plan(256,128,5,19,true,false);
+            case ModelStore.QWEN27: return new Plan(256,128,5,1,true,false);
             case ModelStore.GEMMA: return new Plan(256,128,5,GEMMA_LAYERS,true,false);
             case ModelStore.HORIZON: return new Plan(256,128,5,HORIZON_LAYERS,true,false);
             case ModelStore.QWEN_SMALL: return new Plan(1024,512,5,0,false,false);
@@ -49,16 +61,20 @@ public final class Engine {
             default: throw new IllegalArgumentException("模型配置不存在。");
         }
     }
-    static int[] windows(int model){
+    static int[] windows(int model){return windows(model,false);}
+    static int[] windows(int model,boolean debug){
         if(!ModelStore.isModel(model))throw new IllegalArgumentException("模型无效。");
-        return ModelStore.general(model)?new int[]{4096,8192,16384}:new int[]{4096,8192,16384,32768,65536};
+        if(debug||!ModelStore.general(model))return new int[]{4096,8192,16384,32768,65536};
+        if(model==ModelStore.QWEN27||ModelStore.fourth(model))return new int[]{4096};
+        return new int[]{4096,8192,16384};
     }
-    static boolean validWindow(int model,int ctx){
+    static boolean validWindow(int model,int ctx){return validWindow(model,ctx,false);}
+    static boolean validWindow(int model,int ctx,boolean debug){
         if(!ModelStore.isModel(model))return false;
-        for(int window:windows(model))if(ctx==window)return true;
+        for(int window:windows(model,debug))if(ctx==window)return true;
         return false;
     }
-    static boolean supportsThinking(int model){return ModelStore.isModel(model);}
+    static boolean supportsThinking(int model){return ModelStore.isModel(model)&&model!=ModelStore.QWEN27&&!ModelStore.fourth(model);}
     enum Mode {
         QUICK("长文速读",true,false),
         QUICK_JOINT("速读与双设备",true,true),
@@ -77,9 +93,13 @@ public final class Engine {
         final Mode mode;
         final String effort;
         final Plan plan;
+        final boolean debug;
         Session(int model,int ctx,Mode mode,boolean cpu,int maximum,int budget,String effort){
-            if(!validWindow(model,ctx))throw new IllegalArgumentException("模型或上下文窗口无效。");
-            total=ChatStore.totalOutput(maximum,budget);
+            this(model,ctx,mode,cpu,maximum,budget,effort,false);
+        }
+        Session(int model,int ctx,Mode mode,boolean cpu,int maximum,int budget,String effort,boolean debug){
+            if(!validWindow(model,ctx,debug))throw new IllegalArgumentException("模型或上下文窗口无效。");
+            total=ChatStore.totalOutput(maximum,budget,debug);
             if(total>=ctx)
                 throw new IllegalArgumentException("思考和正文的总上限必须小于上下文窗口。");
             if(budget==0){
@@ -92,7 +112,7 @@ public final class Engine {
             }
             this.plan=plan(model,mode,cpu);
             this.model=model;this.ctx=ctx;this.mode=mode;this.maximum=maximum;
-            this.budget=budget;this.effort=effort;
+            this.budget=budget;this.effort=effort;this.debug=debug;
         }
         void writeRequest(DataOutputStream input,byte[] prompt) throws IOException{
             input.writeInt(prompt.length);
@@ -102,7 +122,8 @@ public final class Engine {
         }
         String key(File file){
             return file.getAbsolutePath()+"#"+model+"#"+ctx+"#"+mode.name()+"#"+plan.device()+"#"+
-                plan.batch+"/"+plan.ubatch+"#"+plan.threads+"#"+plan.layers+"#"+plan.host+"#"+budget+"#"+effort;
+                plan.batch+"/"+plan.ubatch+"#"+plan.threads+"#"+plan.layers+"#"+plan.host+"#"+budget+"#"+effort+
+                (debug?"#debug":"");
         }
         void checkReady(int loaded,Object selected,int thinking,Object effort) throws IOException{
             if(loaded!=model||!mode.name().equals(selected)||thinking!=budget||!this.effort.equals(effort))
@@ -129,6 +150,7 @@ public final class Engine {
         for(String name:new ArrayList<>(env.keySet()))
             if(name.startsWith("CB_")||name.startsWith("GGML_HEXAGON_"))env.remove(name);
         env.put("CB_MODEL_ID",Integer.toString(model));
+        if(cfg.debug)env.put("CB_DEBUG_LIMITS",ON);
         env.put("CB_CONTEXT",Integer.toString(ctx));
         env.put("CB_MODE",mode.name());
         env.put("CB_NO_THINK",cfg.budget==0?ON:OFF);
@@ -212,7 +234,8 @@ public final class Engine {
             while(end>start&&value.charAt(end-1)<=' ')end--;
             int chars=value.codePointCount(start,end);
             String label=(done?"思考过程":"正在思考…")+(chars==0?"":"  ·  "+chars+" 个字符");
-            if(used>=0&&used<=budget&&ChatStore.validBudget(budget))
+            // A saved turn retains its original counts when the current profile changes.
+            if(used>=0&&used<=budget&&ChatStore.validBudget(budget,true))
                 label+="\n已用 "+used+" / "+budget+" 个词元（含标记）";
             return label;
         }
@@ -324,8 +347,11 @@ public final class Engine {
         String assistant="<|im_start|>assistant\n";
         String previous=assistant+(model==LFM3?"<think></think>":"<think>\n\n</think>\n\n");
         String current=enabled?assistant+(model==LFM3?"<think>":"<think>\n"):previous;
-        // All earlier turns precede the last query in the embedded Qwen templates.
-        if(ModelStore.qwen(model))previous=assistant;
+        // The 3.8 and 4 templates retain the empty thought block in prior turns.
+        if(ModelStore.fourth(model)){
+            head="<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n";
+            current=previous=assistant+"<think></think>";
+        }else if(ModelStore.qwen(model)&&model!=ModelStore.QWEN27)previous=assistant;
         if(model==ModelStore.GEMMA){
             head=enabled?"<bos><|turn>system\n<|think|>\n<turn|>\n":"<bos>";
             user="<|turn>user\n";end="<turn|>\n";current=previous="<|turn>model\n";
@@ -402,6 +428,32 @@ public final class Engine {
         byte[] data=new byte[len];output.readFully(data);
         return new String(data,StandardCharsets.UTF_8);
     }
+    static final class NativeFailure extends IOException {
+        // E frames contain short application messages. Keep paths and multiline runtime logs out of chat.
+        private static final Pattern MESSAGE=Pattern.compile("[\\u4e00-\\u9fff0-9 ，、：-]+。|"+
+                "未找到计算设备 HTP0。|请为图片问答选择千问 3[.]5 视觉模型。");
+        NativeFailure(String message){
+            super(message!=null&&message.length()<=160&&MESSAGE.matcher(message).matches()
+                    ?message:"本机推理未完成，请检查模型设置后重试。");
+        }
+    }
+    static IOException failure(IOException ex,int model,Mode mode,boolean cpu,boolean debug,String tail,boolean exited){
+        // The worker can exit as soon as it sends an E frame. Preserve its specific
+        // rejection for extended settings, even if stderr also reported allocation failure.
+        if(debug&&ex instanceof NativeFailure)return ex;
+        if(mode!=null&&mode.sparse&&tail.contains("sparse error"))
+            return new IOException("长文速读未完成，请在设置中选择「完整注意力」后重试。",ex);
+        if(mode!=null&&mode.joint&&tail.contains("joint error"))
+            return new IOException("双设备计算未完成，请在设置中取消勾选「双设备」后重试。",ex);
+        if(tail.contains("runtime link error"))
+            return new IOException("系统未能加载骁龙运行库。",ex);
+        if(tail.contains("allocation failed"))
+            return new IOException(ChatStore.supportsCpu(model)&&!cpu?"内存分配失败。请在设置中选择兼容模式，或换用更小的模型。":
+                    "内存分配失败，请关闭占用内存较多的应用或使用更小的模型。",ex);
+        if(ex instanceof EOFException||exited)
+            return new IOException(ChatStore.supportsCpu(model)&&!cpu?"本机推理中断，请在设置中选择兼容模式后重试。":"本机推理进程中断，请重新发送。",ex);
+        return ex;
+    }
     private static int integer(JSONObject report,String name) throws IOException {
         return counter(report.opt(name));
     }
@@ -411,12 +463,17 @@ public final class Engine {
         return ((Number)value).intValue();
     }
     static String weightSummary(int model,Object quant,Object bytes,Object params) throws IOException {
-        String expected=model==ModelStore.QWEN_SMALL?"Q4_0":"Q4_K_M";
-        if(!ModelStore.isModel(model)||!expected.equals(quant)||
+        if(!ModelStore.isModel(model))throw new IOException("模型编号无效。");
+        String expected=ModelStore.quantization(model);
+        if(!expected.equals(quant)||
                 !(bytes instanceof Long||bytes instanceof Integer)||!(params instanceof Long||params instanceof Integer))
             throw new IOException("量化格式或权重统计与模型清单不符。");
         long size=((Number)bytes).longValue(), n=((Number)params).longValue();
-        if(size<=0||size>ModelStore.SIZES[model]||n<=0||n>size*2||size>4.0*n)
+        if(size<=0||size>ModelStore.SIZES[model]||n<=0||size>4.0*n||
+                (model==ModelStore.QWEN27 ? n!=26895998464L||size!=7195047936L :
+                 model==ModelStore.V3 ? n!=8999892096L||size!=4543681024L :
+                 model==ModelStore.PREVIEW ? n!=8999835008L||size!=4543648912L :
+                 model==ModelStore.QWEN9_Q3 ? n!=8953803264L||size!=4662675456L : n>size*2))
             throw new IOException("权重统计超出范围。");
         return String.format(Locale.CHINA,"%s  ·  权重平均 %.4f 位/参数",expected,8.0*size/n);
     }
@@ -447,7 +504,9 @@ public final class Engine {
         env.put("TMPDIR",cache.getAbsolutePath());env.put("HOME",cache.getAbsolutePath());
         env.put("XDG_CACHE_HOME",cache.getAbsolutePath());env.put("HF_HUB_OFFLINE","1");
         synchronized(trace){trace.setLength(0);}
-        Process p=builder.start();
+        Process p;
+        try{p=builder.start();}
+        catch(IOException e){throw new IOException("无法启动本机推理进程，请检查应用安装。",e);}
         synchronized(lock){
             if(version!=revision||cancelled){p.destroyForcibly();throw new InterruptedException();}
             process=p;
@@ -456,7 +515,7 @@ public final class Engine {
         input=new DataOutputStream(new BufferedOutputStream(p.getOutputStream()));
         output=new DataInputStream(new BufferedInputStream(p.getInputStream()));
         int k=output.readUnsignedByte();String s=receive();
-        if(k=='E')throw new IOException(s);
+        if(k=='E')throw new NativeFailure(s);
         JSONObject report=new JSONObject(s);
         cfg.checkReady(integer(report,"model"),report.opt("mode"),integer(report,"thinking_budget"),report.opt("effort"));
         if(k!='R'||report.getInt("ctx")!=ctx||!device.equals(report.getString("device"))||
@@ -471,6 +530,10 @@ public final class Engine {
     }
     Output generate(int version,File file,int model,int ctx,Mode mode,boolean cpu,File projector,List<File> images,
                     List<String[]> turns,String q,int max,int thinkingBudget,String effort,Listener l) throws Exception {
+        return generate(version,file,model,ctx,mode,cpu,projector,images,turns,q,max,thinkingBudget,effort,l,false);
+    }
+    Output generate(int version,File file,int model,int ctx,Mode mode,boolean cpu,File projector,List<File> images,
+                    List<String[]> turns,String q,int max,int thinkingBudget,String effort,Listener l,boolean debug) throws Exception {
         long begin=SystemClock.elapsedRealtime();
         synchronized(lock){
             if(version!=revision)throw new InterruptedException("已停止生成。");
@@ -479,7 +542,7 @@ public final class Engine {
         }
         boolean reuse=false;
         try{
-            Session cfg=new Session(model,ctx,mode,cpu,max,thinkingBudget,effort);
+            Session cfg=new Session(model,ctx,mode,cpu,max,thinkingBudget,effort,debug);
             Plan plan=cfg.plan;
             if(file==null||!file.isFile()||!file.canRead()||!file.getName().equals(ModelStore.FILES[model])||
                     file.length()!=ModelStore.SIZES[model])
@@ -506,8 +569,9 @@ public final class Engine {
                     JSONObject p=new JSONObject(data);
                     l.onProgress("正在读取输入　"+p.getInt("done")+" / "+p.getInt("total")+" 词元");
                 }else if(k=='E'){
-                    reuse=images.isEmpty()&&data.contains("上下文不足");
-                    throw new IOException(data);
+                    NativeFailure failure=new NativeFailure(data);
+                    reuse=images.isEmpty()&&failure.getMessage().startsWith("上下文不足：");
+                    throw failure;
                 }else if(k=='D'){
                     JSONObject d=new JSONObject(data);
                     long elapsed=SystemClock.elapsedRealtime()-begin;
@@ -556,17 +620,8 @@ public final class Engine {
             if(ex instanceof IOException&&process!=null){
                 String tail;
                 synchronized(trace){tail=trace.toString();}
-                if(mode!=null&&mode.sparse&&tail.contains("sparse error"))
-                    throw new IOException("长文速读未完成，请在设置中选择「完整注意力」后重试。",ex);
-                if(mode!=null&&mode.joint&&tail.contains("joint error"))
-                    throw new IOException("双设备计算未完成，请在设置中取消勾选「双设备」后重试。",ex);
-                if(tail.contains("runtime link error"))
-                    throw new IOException("系统未能加载骁龙运行库。",ex);
-                if(tail.contains("allocation failed"))
-                    throw new IOException(ModelStore.general(model)&&!cpu?"内存分配失败。请在设置中选择兼容模式，或换用更小的模型。":
-                            "内存分配失败，请关闭占用内存较多的应用或使用更小的模型。",ex);
-                if(ex instanceof EOFException || (process!=null&&!process.isAlive()))
-                    throw new IOException(ModelStore.general(model)&&!cpu?"本机推理中断，请在设置中选择兼容模式后重试。":"本机推理进程中断，请重新发送。",ex);
+                Process worker=process;
+                throw failure((IOException)ex,model,mode,cpu,debug,tail,worker!=null&&!worker.isAlive());
             }
             throw ex;
         }finally{

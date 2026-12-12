@@ -42,6 +42,31 @@ double ms(Time from, Time to = Clock::now()) {
 struct Closed {};
 struct Error { Text message; };
 struct Reject { Text message; };
+#ifdef CB_DEVICE_BENCH
+// Used only by the standalone benchmark. Never include token IDs in the application log.
+static unsigned long long metric(const char *path, const char *key) {
+    FILE *f = std::fopen(path,"r");
+    if (!f) throw Error{"无法打开进程统计。"};
+    char line[512];
+    unsigned long long v=0;
+    bool found=false;
+    while (std::fgets(line,sizeof(line),f)) {
+        if (!std::strncmp(line,key,std::strlen(key)) &&
+            std::sscanf(line+std::strlen(key),"%llu",&v)==1) { found=true; break; }
+    }
+    std::fclose(f);
+    if (!found) throw Error{"进程统计缺少必需字段。"};
+    return v;
+}
+static void observe(const char *stage, int pos=-1, int token=-1) {
+    const auto t=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+    const auto rb=metric("/proc/self/io","read_bytes:");
+    const auto hwm=metric("/proc/self/status","VmHWM:");
+    std::fprintf(stderr,"bench %s %d %d %lld %llu %llu\n",stage,pos,token,(long long)t,rb,hwm);
+}
+#else
+static inline void observe(const char *,int=-1,int=-1) {}
+#endif
 int wire = -1;
 
 // File descriptor 1 is redirected to stderr before initializing vendor libraries.
@@ -93,6 +118,9 @@ bool safe_host() {
     throw Error{"主机兼容模式参数无效。"};
 }
 void logger(ggml_log_level level, const char * text, void *) {
+#ifdef CB_DEVICE_BENCH
+    if (level == GGML_LOG_LEVEL_DEBUG && std::strstr(text, " profile-op ")) std::fputs(text, stderr);
+#endif
     if (level == GGML_LOG_LEVEL_DEBUG && std::strstr(text, "assigned to device ")) {
         std::fputs(text, stderr);
     }
@@ -218,6 +246,7 @@ struct Session {
             mp.load_mode = LLAMA_LOAD_MODE_MMAP;
         }
         std::fprintf(stderr, "session allocation accel_layers=%d safe_host=%d\n", mp.n_gpu_layers, int(safe_host()));
+        mp.load_mtp = false;
         mp.lazy_mode = LLAMA_LAZY_MODE_OFF;
         model.reset(llama_model_load_from_file(argv[1], mp));
         if (!model) throw Error{"无法载入模型，请检查模型文件和可用内存。"};
@@ -286,10 +315,25 @@ struct Session {
                  "\",\"thinking_budget\":" + to_string(config.budget) + ",\"effort\":\"" + config.effort + "\"";
         const uint64_t bytes = llama_model_size(model.get()), params = llama_model_n_params(model.get());
         const auto format = llama_model_ftype(model.get());
-        if (!bytes || !params || format != (config.model == 2 ? LLAMA_FTYPE_MOSTLY_Q4_0 : LLAMA_FTYPE_MOSTLY_Q4_K_M))
+        auto expected = LLAMA_FTYPE_MOSTLY_Q4_K_M;
+        const char *quant = "Q4_K_M";
+        uint64_t expected_bytes = 0, expected_params = 0;
+        switch (config.model) {
+            case 2: expected = LLAMA_FTYPE_MOSTLY_Q4_0; quant = "Q4_0"; break;
+            case 7: expected = LLAMA_FTYPE_MOSTLY_Q3_K_M; quant = "Q3_K_M";
+                    expected_bytes = 4662675456ULL; expected_params = 8953803264ULL; break;
+            case 8: expected = LLAMA_FTYPE_MOSTLY_IQ2_XXS; quant = "UD-IQ2_XXS";
+                    expected_bytes = 7195047936ULL; expected_params = 26895998464ULL; break;
+            case 9: expected = LLAMA_FTYPE_MOSTLY_Q3_K_M; quant = "Q3_K_M";
+                    expected_bytes = 4543681024ULL; expected_params = 8999892096ULL; break;
+            case 10: expected = LLAMA_FTYPE_MOSTLY_Q3_K_M; quant = "Q3_K_M";
+                     expected_bytes = 4543648912ULL; expected_params = 8999835008ULL; break;
+        }
+        if (!bytes || !params || format != expected ||
+            (expected_bytes && (params!=expected_params || bytes!=expected_bytes)))
             throw Error{"权重大小或量化类型与模型清单不符。"};
         ready += ",\"weight_bytes\":" + to_string(bytes) + ",\"parameters\":" + to_string(params) +
-                 ",\"quantization\":\"" + (format == LLAMA_FTYPE_MOSTLY_Q4_0 ? "Q4_0" : "Q4_K_M") + "\"";
+                 ",\"quantization\":\"" + quant + "\"";
         if (vision) ready += ",\"images\":" + to_string(vision->pictures.size()) +
                               ",\"vision_load_ms\":" + to_string(vision->load_ms);
         ready += "}";
@@ -392,6 +436,7 @@ struct Session {
 
     void answer(const Text & prompt, uint32_t limit) {
         if (!config.accepts(prompt,limit)) throw Reject{"消息模板或输出上限与思考设置不匹配。"};
+        observe("begin");
         cb_reset_usage();
         const auto start = Clock::now();
         if (vision) {
@@ -424,6 +469,7 @@ struct Session {
             const bool last = cache.size() + count == input.size();
             decode(input.data() + cache.size(), count, last);
             llama_synchronize(ctx.get());
+            observe("prefill",int(cache.size()));
             if (!last && ms(progress) >= 1000.0) {
                 frame('P', "{\"done\":" + to_string(cache.size()) + ",\"total\":" + to_string(input.size()) + "}");
                 progress = Clock::now();
@@ -462,6 +508,7 @@ struct Session {
                      !std::strcmp(marker, "<|im_start|>") || !std::strcmp(marker,"</s>")));
             if (!thinking && stop) break;
             last_token = Clock::now();
+            observe("sample",int(counts.total()+1),id);
             if (!counts.total()) first_token = last_token;
             if (thinking && (id==closing || stop || counts.thinking_tokens()+transition.size()>=config.budget)) {
                 forced = id!=closing;
@@ -519,6 +566,7 @@ struct Session {
                 ",\"image_tokens\":" + to_string(vision->image_tokens) +
                 ",\"positions\":" + to_string(vision->positions) +
                 ",\"vision_eval_ms\":" + to_string(vision->eval_ms);
+        observe("end",int(counts.total()));
         frame('D', report + "}");
     }
 
@@ -555,6 +603,7 @@ int main(int argc, char ** argv) {
     try {
         if (argc != 8) throw Error{"启动参数不完整。"};
         const auto config = cb_policy::parse(argv,cb_policy::collect(environ));
+        observe("start");
         struct stat info{};
         if (stat(argv[1], &info) || !S_ISREG(info.st_mode) || info.st_size != cb_policy::models[config.model].size)
             throw Error{"模型大小与选择的模型不符。"};
@@ -576,6 +625,7 @@ int main(int argc, char ** argv) {
         llama_backend_init();
         try {
             Session session(argv,config);
+            observe("ready");
             session.loop();
         } catch (const Closed &) {}
         llama_backend_free();

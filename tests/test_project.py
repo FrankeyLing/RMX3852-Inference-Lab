@@ -22,15 +22,21 @@ class SourceTests(unittest.TestCase):
         digests = re.findall(r'"([a-f0-9]{64})"', source)
         sizes = re.findall(r'\b([0-9]{8,})L\b', source)
         page = (ROOT / "docs/models.md").read_text("utf-8")
-        rows = [s for s in page.splitlines() if "https://huggingface.co/" in s]
-        self.assertEqual(len(set(names)), 8)
+        rows = [s for s in page.splitlines() if s.startswith("| ") and ".gguf`]" in s]
+        local = {"Qwen4-9B-A3B-v3-Q3_K_M.gguf": "../tools/qwen4_v3/README.md",
+                 "Qwen4-9B-Preview-Q3_K_M.gguf": "../tools/qwen4_preview/README.md"}
+        self.assertEqual(len(set(names)), 12)
         self.assertEqual(len(set(digests)), len(names))
         for name, digest, size, row in zip(names, digests, sizes, rows, strict=True):
             download = "mmproj-F16.gguf" if name.startswith("mmproj-") else name
             self.assertIn(name, page)
             self.assertIn(digest[:12], row)
             self.assertIn(format(int(size), ","), row)
-            self.assertRegex(row, r"/blob/[a-f0-9]{40}/" + re.escape(download) + r"\)")
+            if name in local:
+                self.assertIn(f"[`{name}`]({local[name]})", row)
+                self.assertTrue((ROOT / "docs" / local[name]).is_file())
+            else:
+                self.assertRegex(row, r"/blob/[a-f0-9]{40}/" + re.escape(download) + r"\)")
 
     def test_local_document_links(self):
         for doc in [*ROOT.glob("*.md"), *(ROOT / "docs").glob("*.md")]:

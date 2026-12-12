@@ -1,4 +1,5 @@
 """Build the Android offline inference process with the b13171 runtime ABI."""
+import argparse
 import hashlib
 import os
 from pathlib import Path
@@ -40,7 +41,9 @@ def verify_vision_api(tools):
     print(f"Verified {len(imports)} image entry points.")
 
 
-def build():
+def build(*, measure=False, compare=False):
+    if measure and compare:
+        raise ValueError("Choose a single probe")
     tools = toolchain()
     for name in ("libllama.so", "libggml.so", "libggml-base.so"):
         if not (LIB / name).is_file():
@@ -49,7 +52,9 @@ def build():
         raise SystemExit(f"Missing the shared headers under {GGML}")
     verify_vision_api(tools)
     OUTPUT.mkdir(parents=True, exist_ok=True)
-    target = OUTPUT / "libsession.so"
+    target = OUTPUT / ("tests/measure/session_compare" if compare else
+                       "tests/measure/session_measure" if measure else "libsession.so")
+    target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=OUTPUT, prefix="session-") as temp:
         env = dict(os.environ, TEMP=temp, TMP=temp)
         exe = Path(temp) / target.name
@@ -59,6 +64,8 @@ def build():
             "-fvisibility=hidden", "-fvisibility-inlines-hidden", "-ffunction-sections",
             "-fdata-sections", "-Wl,--gc-sections", "-Wl,--no-undefined", "-Wl,-z,now",
             "-Wl,-z,relro", "-Wl,-z,max-page-size=16384", "-Wl,--exclude-libs,ALL",
+            *(["-DCB_DEVICE_BENCH=1"] if measure or compare else []),
+            *(["-DCB_COMPARE=1"] if compare else []),
             "-I", HERE / "include", "-I", GGML, "session.cpp",
             "-L", OUTPUT, "-L", LIB, "-lllama", "-lggml", "-lggml-base", "-lm", "-ldl", "-o", exe,
         ], cwd=HERE, env=env, check=True)
@@ -71,4 +78,7 @@ def build():
 
 
 if __name__ == "__main__":
-    build()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--measure", action="store_true", help="build a separate probe for synthetic prompts")
+    parser.add_argument("--compare", action="store_true", help="compare the two pruned models with a 32-token limit")
+    build(**vars(parser.parse_args()))

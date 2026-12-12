@@ -7,6 +7,7 @@ import hashlib
 import os
 from pathlib import Path
 import secrets
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -71,9 +72,18 @@ def compile_java(java: Path, tools: Path, platform: Path, tmp: Path) -> tuple[Pa
     classes.mkdir()
     resources, base = tmp / "resources.zip", tmp / "base.apk"
     aapt2 = tools / "aapt2.exe"
+    assets = tmp / "assets"
+    shutil.copytree(APP / "assets", assets)
+    if (assets / "limits.bin").exists():
+        raise ValueError("Keep the debug verifier in .local only.")
+    verifier = LOCAL / "limits.bin"
+    if verifier.exists():
+        if verifier.stat().st_size != 48 or not verifier.is_file():
+            raise ValueError("Invalid experimental settings verifier.")
+        shutil.copyfile(verifier, assets / "limits.bin")
     run(aapt2, "compile", "--dir", "res", "-o", resources)
     run(aapt2, "link", "-I", platform, "--manifest", "AndroidManifest.xml",
-        "--java", generated, "-A", "assets", "-o", base, resources)
+        "--java", generated, "-A", assets, "-o", base, resources)
     sources = sorted((APP / "src").rglob("*.java")) + sorted(generated.rglob("*.java"))
     run(java / "javac.exe", "-source", "8", "-target", "8", "-Xlint:-options",
         "-encoding", "UTF-8", "-classpath", platform, "-d", classes, *sources)

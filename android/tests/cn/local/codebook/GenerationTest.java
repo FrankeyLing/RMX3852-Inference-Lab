@@ -80,6 +80,50 @@ public final class GenerationTest {
         cfg.checkCounters(8195, 8192, 1, 3, 0, 0, 0);
     }
 
+    private static void debugCounts() throws IOException {
+        for (int budget : new int[]{16384,32768}) {
+            int limit = budget == 16384 ? 32768 : 16384;
+            Engine.Session cfg = new Engine.Session(ModelStore.QWEN9,65536,Engine.Mode.FULL,false,limit,budget,"on",true);
+            Engine.Generation stream = new Engine.Generation(cfg);
+            stream.append('H',"thinking");
+            Engine.Output first = stream.counts(1,0);
+            assert first.status(budget,limit).contains("1 / " + budget);
+            Engine.Output end = stream.counts(budget,0);
+            assert Engine.Output.thoughtLabel(end.thinking,budget,budget,true).contains(budget + " / " + budget);
+            assert !Engine.Output.thoughtLabel(end.thinking,budget,65536,true).contains(" / ");
+            stream.append('T',"answer");
+            stream.counts(budget,1);
+            Engine.Output last = stream.counts(budget,limit);
+            assert last.stopped(budget,limit).contains(limit + " / " + limit);
+            assert stream.finish(budget,limit) == last;
+            cfg.checkCounters(49152,budget,1,limit,0,0,0);
+            reject(() -> stream.counts(budget + 1,limit));
+            reject(() -> stream.counts(budget,limit + 1));
+        }
+    }
+
+    private static void debugFailure() {
+        Engine.Session cfg = new Engine.Session(ModelStore.QWEN9,65536,Engine.Mode.FULL,false,16384,32768,"on",true);
+        Engine.NativeFailure error = new Engine.NativeFailure("无法分配模型上下文，请调小窗口后重试。");
+        assert error.getMessage().equals("无法分配模型上下文，请调小窗口后重试。");
+        for (String allowed : new String[]{"上下文不足：输入 50000 个词元，预留输出 32768 个词元，窗口 65536 个词元。",
+                "上下文不足：图文输入 20 个词元，预留输出 4096 个词元，窗口 4096 个词元。",
+                "未找到计算设备 HTP0。","请为图片问答选择千问 3.5 视觉模型。","推理中断，错误代码为 -3。"})
+            assert new Engine.NativeFailure(allowed).getMessage().equals(allowed);
+        for (String blocked : new String[]{"allocation failed","错误：/test/folder。","错误：路径\\文件。",
+                "模型加载失败。\n详细信息。","设备错误。\u0000","路径=","",null})
+            assert new Engine.NativeFailure(blocked).getMessage().equals("本机推理未完成，请检查模型设置后重试。");
+        for (boolean exited : new boolean[]{false,true}) {
+            for (String log : new String[]{"","allocation failed"}) {
+                assert Engine.failure(error,cfg.model,cfg.mode,false,cfg.debug,log,exited)==error;
+            }
+            IOException normal = Engine.failure(error,cfg.model,cfg.mode,false,false,"allocation failed",exited);
+            assert normal.getCause()==error && normal.getMessage().startsWith("内存分配失败");
+            IOException silent = Engine.failure(new java.io.EOFException(),cfg.model,cfg.mode,false,true,"",exited);
+            assert silent.getMessage().startsWith("本机推理中断");
+        }
+    }
+
     private static void direct() throws IOException {
         for (Engine.Session cfg : new Engine.Session[]{
                 session(ModelStore.QWEN9, 0), session(ModelStore.GEMMA, 4096)}) {
@@ -159,6 +203,18 @@ public final class GenerationTest {
     public static void main(String[] args) throws IOException {
         assert Engine.weightSummary(ModelStore.QWEN9,"Q4_K_M",5669554176L,8953803264L)
                 .equals("Q4_K_M  ·  权重平均 5.0656 位/参数");
+        assert Engine.weightSummary(ModelStore.QWEN9_Q3,"Q3_K_M",4662675456L,8953803264L)
+                .equals("Q3_K_M  ·  权重平均 4.1660 位/参数");
+        reject(() -> Engine.weightSummary(ModelStore.QWEN9_Q3,"Q4_K_M",4662675456L,8953803264L));
+        assert Engine.weightSummary(ModelStore.PREVIEW,"Q3_K_M",4543648912L,8999835008L).contains("4.0389");
+        reject(() -> Engine.weightSummary(ModelStore.PREVIEW,"Q3_K_M",4543681024L,8999892096L));
+        assert Engine.weightSummary(ModelStore.V3,"Q3_K_M",4543681024L,8999892096L).contains("4.0389");
+        reject(() -> Engine.weightSummary(ModelStore.V3,"Q3_K_M",4543681025L,8999892096L));
+        assert Engine.weightSummary(ModelStore.QWEN27,"UD-IQ2_XXS",7195047936L,26895998464L).contains("2.1401");
+        reject(() -> Engine.weightSummary(ModelStore.QWEN27,"IQ2_XXS",7195047936L,26895998464L));
+        reject(() -> Engine.weightSummary(ModelStore.QWEN27,"UD-IQ2_XXS",7195047936L,26895998465L));
+        reject(() -> Engine.weightSummary(ModelStore.QWEN9,"Q3_K_M",4662675456L,8953803264L));
+        reject(() -> Engine.weightSummary(ModelStore.QWEN9_Q3,"Q3_K_M",5669554176L,8953803264L));
         assert Engine.weightSummary(ModelStore.QWEN_SMALL,"Q4_0",552074496,752393024).contains("5.8701");
         reject(() -> Engine.weightSummary(ModelStore.QWEN9,"Q4_0",5669554176L,8953803264L));
         reject(() -> Engine.weightSummary(ModelStore.QWEN9,"Q4_K_M",5669554176L,0));
@@ -166,6 +222,8 @@ public final class GenerationTest {
         reject(() -> Engine.weightSummary(ModelStore.QWEN9,"Q4_K_M",null,8953803264L));
         naturalEnd();
         budgetEnd();
+        debugCounts();
+        debugFailure();
         direct();
         malformed();
         jointSteps();

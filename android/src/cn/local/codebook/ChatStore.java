@@ -15,32 +15,49 @@ final class ChatStore {
     private final ArrayList<Long> order = new ArrayList<>();
     private long lastIssued;
 
-    static boolean validLimit(int n) {
-        return n == 512 || n == 1024 || n == 2048 || n == 4096;
+    static final int DEFAULT_BUDGET = 2048;
+    private static final int[] ANSWERS = {512, 1024, 2048, 4096};
+    private static final int[] DEBUG_ANSWERS = {512, 1024, 2048, 4096, 8192, 16384, 32768};
+    private static final int[] BUDGETS = {DEFAULT_BUDGET, 4096, 8192};
+    private static final int[] DEBUG_BUDGETS = {DEFAULT_BUDGET, 4096, 8192, 16384, 32768};
+
+    static int[] answers(boolean debug) { return (debug ? DEBUG_ANSWERS : ANSWERS).clone(); }
+    static int[] budgets(boolean debug) { return (debug ? DEBUG_BUDGETS : BUDGETS).clone(); }
+
+    static boolean validLimit(int n) { return validLimit(n, false); }
+    static boolean validLimit(int n, boolean debug) {
+        return java.util.Arrays.binarySearch(debug ? DEBUG_ANSWERS : ANSWERS, n) >= 0;
     }
 
-    static final int DEFAULT_BUDGET = 2048;
-
-    static boolean validBudget(int amount) {
-        return amount == DEFAULT_BUDGET || amount == 4096 || amount == 8192;
+    static boolean validBudget(int amount) { return validBudget(amount, false); }
+    static boolean validBudget(int amount, boolean debug) {
+        return java.util.Arrays.binarySearch(debug ? DEBUG_BUDGETS : BUDGETS, amount) >= 0;
     }
 
     // Only a disabled request sends zero. Saved options retain the last selected tier.
     static int totalOutput(int limit, int activeBudget) {
-        if (!validLimit(limit)) throw new IllegalArgumentException("请选择有效的正文上限。");
-        if (activeBudget != 0 && !validBudget(activeBudget))
-            throw new IllegalArgumentException("思考上限只能选 2,048、4,096 或 8,192 个词元。");
+        return totalOutput(limit, activeBudget, false);
+    }
+
+    static int totalOutput(int limit, int activeBudget, boolean debug) {
+        if (!validLimit(limit, debug)) throw new IllegalArgumentException("请选择有效的正文上限。");
+        if (activeBudget != 0 && !validBudget(activeBudget, debug))
+            throw new IllegalArgumentException(debug ? "请选择有效的思考上限。" : "思考上限只能选 2,048、4,096 或 8,192 个词元。");
         return limit + activeBudget;
     }
 
     static int minimumWindow(int model, int limit, int activeBudget) {
-        int total = totalOutput(limit, activeBudget);
-        for (int window : Engine.windows(model)) if (total < window) return window;
+        return minimumWindow(model, limit, activeBudget, false);
+    }
+
+    static int minimumWindow(int model, int limit, int activeBudget, boolean debug) {
+        int total = totalOutput(limit, activeBudget, debug);
+        for (int window : Engine.windows(model, debug)) if (total < window) return window;
         throw new IllegalArgumentException("此模型的上下文窗口不足，请降低输出上限。");
     }
 
     static boolean supportsCpu(int model) {
-        return ModelStore.isModel(model) && ModelStore.general(model);
+        return ModelStore.general(model) && !Engine.fixedPlan(model);
     }
 
     static boolean validEffort(String value) {
@@ -52,26 +69,35 @@ final class ChatStore {
         return joint ? Engine.Mode.FULL_JOINT : Engine.Mode.FULL;
     }
 
+    private static String optionsKey(int model, boolean debug) {
+        return (debug ? "unified_debug_model_" : "unified_model_") + model + "_";
+    }
+
     static final class Options {
         final int model, window, limit;
         final Engine.Mode mode;
-        final boolean cpu, thinking;
+        final boolean cpu, thinking, debug;
         final int budget;
         final String effort;
 
         Options(int model, int window, int limit, Engine.Mode mode, boolean cpu, boolean thinking,
                 int budget, String effort) {
-            if (!ModelStore.isModel(model) || !Engine.validWindow(model, window)
-                    || !validLimit(limit) || mode == null)
+            this(model, window, limit, mode, cpu, thinking, budget, effort, false);
+        }
+
+        Options(int model, int window, int limit, Engine.Mode mode, boolean cpu, boolean thinking,
+                int budget, String effort, boolean debug) {
+            if (!ModelStore.isModel(model) || !Engine.validWindow(model, window, debug)
+                    || !validLimit(limit, debug) || mode == null)
                 throw new IllegalArgumentException("请检查所选模型、上下文窗口和正文上限。");
-            if (cpu && (!supportsCpu(model) || mode != Engine.Mode.FULL))
-                throw new IllegalArgumentException("兼容模式只能使用完整注意力和单设备。");
-            if (!validBudget(budget) || thinking && !Engine.supportsThinking(model))
+            Engine.checkMode(model, mode, cpu);
+            if (!validBudget(budget, debug) || thinking && !Engine.supportsThinking(model))
                 throw new IllegalArgumentException("请检查所选模型和思考上限。");
-            if (totalOutput(limit, thinking ? budget : 0) >= window)
+            if (totalOutput(limit, thinking ? budget : 0, debug) >= window)
                 throw new IllegalArgumentException("请扩大上下文窗口或降低输出上限，给输入留出空间。");
             if (model == ModelStore.HORIZON ? !validEffort(effort) : !"on".equals(effort))
                 throw new IllegalArgumentException("当前模型的思考强度无效。");
+            this.debug = debug;
             this.effort = effort;
             this.thinking = thinking;
             this.budget = budget;
@@ -85,7 +111,7 @@ final class ChatStore {
         String nativeEffort() { return thinking ? effort : "off"; }
 
         private void write(SharedPreferences.Editor editor) {
-            String prefix = "unified_model_" + model + "_";
+            String prefix = optionsKey(model, debug);
             editor.putString(prefix + "effort", effort);
             editor.putBoolean(prefix + "thinking", thinking).putInt(prefix + "budget", budget);
             editor.putInt(prefix + "window", window).putInt(prefix + "limit", limit)
@@ -109,26 +135,39 @@ final class ChatStore {
     }
 
     private static Options normalized(int model, int window, int limit, Engine.Mode mode, boolean cpu) {
-        if (!Engine.validWindow(model, window)) {
-            window = model == ModelStore.HORIZON ? 4096 : supportsCpu(model) ? Engine.GENERAL_WINDOW : 65536;
+        return normalized(model, window, limit, mode, cpu, false);
+    }
+
+    private static Options normalized(int model, int window, int limit, Engine.Mode mode, boolean cpu, boolean debug) {
+        if (!Engine.validWindow(model, window, debug)) {
+            // Invalid records always recover to the original window, even for a debug profile.
+            int[] windows = Engine.windows(model);
+            window = model == ModelStore.HORIZON ? 4096 : windows[windows.length-1];
         }
-        if (!validLimit(limit) || limit >= window) limit = 1024;
+        if (!validLimit(limit, debug) || limit >= window) limit = 1024;
         boolean compatible = cpu && supportsCpu(model);
-        return new Options(model, window, limit, compatible ? Engine.Mode.FULL : mode, compatible, false,
-                DEFAULT_BUDGET, model == ModelStore.HORIZON ? "high" : "on");
+        return new Options(model, window, limit, compatible || Engine.fixedPlan(model) ? Engine.Mode.FULL : mode, compatible, false,
+                DEFAULT_BUDGET, model == ModelStore.HORIZON ? "high" : "on", debug);
     }
 
     private static Engine.Mode defaultMode(int model) {
         return model == Engine.LFM3 ? Engine.Mode.QUICK : Engine.Mode.FULL;
     }
 
-    Options options(int model) {
+    Options options(int model) { return options(model, false); }
+
+    Options options(int model, boolean debug) {
         if (!ModelStore.isModel(model)) throw new IllegalArgumentException("模型编号无效。");
-        String key = "unified_model_" + model + "_";
+        String key = optionsKey(model, debug);
+        if (debug && !prefs.contains(key + "window")) {
+            Options base = options(model, false);
+            return new Options(model, base.window, base.limit, base.mode, base.cpu, base.thinking,
+                    base.budget, base.effort, true);
+        }
         Options base = normalized(model, number(prefs, key + "window", 0), number(prefs, key + "limit", 1024),
-                selectedMode(prefs, key + "mode", defaultMode(model)), flag(prefs, key + "cpu"));
+                selectedMode(prefs, key + "mode", defaultMode(model)), flag(prefs, key + "cpu"), debug);
         int budget = number(prefs, key + "budget", DEFAULT_BUDGET);
-        if (!validBudget(budget)) budget = DEFAULT_BUDGET;
+        if (!validBudget(budget, debug)) budget = DEFAULT_BUDGET;
         String effort = base.effort;
         if (model == ModelStore.HORIZON) {
             try {
@@ -137,11 +176,13 @@ final class ChatStore {
             } catch (ClassCastException ignored) { }
         }
         boolean enabled = Engine.supportsThinking(model) && flag(prefs, key + "thinking")
-                && totalOutput(base.limit, budget) < base.window;
-        return new Options(model, base.window, base.limit, base.mode, base.cpu, enabled, budget, effort);
+                && totalOutput(base.limit, budget, debug) < base.window;
+        return new Options(model, base.window, base.limit, base.mode, base.cpu, enabled, budget, effort, debug);
     }
 
     void saveOptions(Options selected, Options[] edited) {
+        for (Options item : edited) if (item != null && item.debug != selected.debug)
+            throw new IllegalArgumentException("设置档位已切换，请重新打开模型设置。");
         SharedPreferences.Editor editor = prefs.edit();
         for (Options item : edited) if (item != null) item.write(editor);
         selected.write(editor);

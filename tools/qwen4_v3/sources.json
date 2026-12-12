@@ -1,0 +1,112 @@
+{
+  "repository": "Theunixroot/Qwen4-9B-A3B",
+  "revision": "3cec23b4338aebbc78381891aac5423bcc6a228d",
+  "files": {
+    "model-00001-of-00005.safetensors": {
+      "bytes": 4253675952,
+      "sha256": "105d17279011a08d4a428f14aa19255d10d3278db5bd890726ab6a52b2d353f9"
+    },
+    "model-00002-of-00005.safetensors": {
+      "bytes": 3897766304,
+      "sha256": "9fa37ba09510db038af3049d50a162a3df95cab312460d36a642ed4df6ebc015"
+    },
+    "model-00003-of-00005.safetensors": {
+      "bytes": 3908054280,
+      "sha256": "1df959ec6517226c331825b9777cade59ca86c0635069c482d811cc2541e7841"
+    },
+    "model-00004-of-00005.safetensors": {
+      "bytes": 3897766304,
+      "sha256": "2581703acf9657bb0a00ec3fe6b68e172897122122f8e7d03dbd3bf0a1ff17d8"
+    },
+    "model-00005-of-00005.safetensors": {
+      "bytes": 2042643056,
+      "sha256": "f19fcd57648aa7b55a848348d8f541ef2e4512e2e7c76d19799da0540f77bcc1"
+    },
+    "config.json": {
+      "bytes": 2599,
+      "sha256": "f6185f30cd75b50461c6879a7a1bac6e97d642599f98f78be7c185a1e8fa445b"
+    },
+    "generation_config.json": {
+      "bytes": 201,
+      "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+    },
+    "model.safetensors.index.json": {
+      "bytes": 88932,
+      "sha256": "f7e65d6b50326a9692d7dfa3ea2abd08b9ff636818c7b46f4696bbe007c1c97f"
+    },
+    "README.md": {
+      "bytes": 14713,
+      "sha256": "a48b2681853de73b4babfea44239da1e9a041466c40468a5b85180a9324d73dc"
+    },
+    "tokenizer-compat/chat_template.jinja": {
+      "bytes": 11897,
+      "sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+    },
+    "tokenizer-compat/merges.txt": {
+      "bytes": 3600846,
+      "sha256": "c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd"
+    },
+    "tokenizer-compat/tokenizer.json": {
+      "bytes": 13305274,
+      "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+    },
+    "tokenizer-compat/tokenizer_config.json": {
+      "bytes": 8645,
+      "sha256": "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+    },
+    "tokenizer-compat/vocab.json": {
+      "bytes": 6970804,
+      "sha256": "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42"
+    },
+    "tokenizer_config.json": {
+      "bytes": 7334,
+      "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "v3_provenance.json": {
+      "bytes": 651,
+      "sha256": "6332c32003dc4723525864ec6cf9b6f371d1fa4efce816d411153f42964e7a44"
+    }
+  },
+  "reference": {
+    "name": "Qwen4-9B-v3-Q4_K_M.gguf",
+    "total_bytes": 5618085888,
+    "bytes": 12582912,
+    "sha256": "78dbb03e42f6e0119a5a0ea96eb47aa5bb665cac82bf5f69a008964b0e1b0517"
+  },
+  "archives": {
+    "win.zip": {
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-win-cpu-x64.zip",
+      "bytes": 25741203,
+      "sha256": "5d91f747a77f5418ba825ec7f6b7a51c31fdbada720a51ad6ba3c3982525fbef"
+    },
+    "upstream.zip": {
+      "url": "https://codeload.github.com/ggml-org/llama.cpp/zip/refs/tags/b13171",
+      "bytes": 43397568,
+      "sha256": "c41e85cdf8f2e874375aee4201de39e3c88d1955c8dd40c82953afaee7003e86"
+    }
+  },
+  "results": {
+    "Theunixroot-Qwen4-9B-A3B-v3-BF16.gguf": {
+      "bytes": 18022188480,
+      "sha256": "3900cd4ea094e496bb331560083cb30802ff4e4517d12d0c579f8b7c02e41ed6",
+      "counts": {
+        "F32": 324,
+        "BF16": 558
+      }
+    },
+    "Qwen4-9B-A3B-v3-Q3_K_M.gguf": {
+      "bytes": 4554687616,
+      "sha256": "b9f1c8a464830004678bd7a3e6d87b0881f868803c452fdbd2d5859b904a7373",
+      "counts": {
+        "Q6_K": 1,
+        "Q3_K": 365,
+        "F32": 324,
+        "Q4_0": 1,
+        "Q5_K": 8,
+        "F16": 1,
+        "Q4_K": 162,
+        "BF16": 20
+      }
+    }
+  }
+}
