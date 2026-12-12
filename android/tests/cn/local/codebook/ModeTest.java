@@ -134,7 +134,7 @@ public final class ModeTest {
         reject(() -> spec.checkCounters(1026, 1, 0, 1025, 0, 0, 0));
         reject(() -> Engine.prompt(spec, Collections.emptyList(), "a\0b", false));
         reject(() -> Engine.prompt(spec, Collections.singletonList(new String[]{"u","a","private"}), "q", false));
-        reject(() -> Engine.prompt(session(4, 8192, full, 0, "off"), Collections.emptyList(), "q", true));
+        reject(() -> Engine.prompt(session(ModelStore.HORIZON, 8192, full, 0, "off"), Collections.emptyList(), "q", true));
     }
 
     private static void outputLimits() throws IOException {
@@ -246,6 +246,12 @@ public final class ModeTest {
         check(ModelStore.QWEN9 == 4 && ModelStore.QWEN9_Q3 == 7 && ModelStore.QWEN27==8 && ModelStore.V3==9 && ModelStore.PREVIEW==10 && ModelStore.FLASH==11 && ModelStore.TABLE==12 && ModelStore.PROJECTOR==13,
                 "Keep existing model identifiers");
         check(!ModelStore.isModel(ModelStore.TABLE) && !ModelStore.complete(ModelStore.TABLE,true,true),"No standalone table");
+        check(ModelStore.PROJECTOR_QWEN9==14 && ModelStore.PROJECTOR_GEMMA==15,"New vision components");
+        for(int id=-1;id<=ModelStore.FILES.length;id++){
+            int expected=id==3?13:id==4||id==7?14:id==5?15:-1;
+            check(ModelStore.projectorFor(id)==expected && ModelStore.supportsImages(id)==(expected>=0),
+                    "Model-specific projector: "+id);
+        }
         for(int mask=0;mask<4;mask++)check(ModelStore.complete(11,(mask&1)!=0,(mask&2)!=0)==(mask==3),"Both shards required");
         String[] formats={"Q4_K_M","Q4_K_M","Q4_0","Q4_K_M","Q4_K_M","Q4_K_M","Q4_K_M",
                 "Q3_K_M","UD-IQ2_XXS","Q3_K_M","Q3_K_M","UD-IQ1_S"};
@@ -379,10 +385,12 @@ public final class ModeTest {
     }
 
     private static void images() {
-        for (int model = ModelStore.QWEN4; model < ModelStore.COUNT; model++) {
-            File projector = new StubFile("/test/" + ModelStore.FILES[ModelStore.PROJECTOR], ModelStore.SIZES[ModelStore.PROJECTOR]);
+        for (int model = 0; model < ModelStore.COUNT; model++) {
+          for (int component : new int[]{ModelStore.PROJECTOR, ModelStore.PROJECTOR_QWEN9, ModelStore.PROJECTOR_GEMMA}) {
+            File projector = new StubFile("/test/" + ModelStore.FILES[component], ModelStore.SIZES[component]);
             List<File> images = new ArrayList<>();
             for (int n = 1; n <= 4; n++) {
+                boolean allowed=component==ModelStore.projectorFor(model) && n<=3;
                 images.add(new StubFile("/test/" + n + ".jpg", 100));
                 Map<String, String> env = new HashMap<>();
                 try {
@@ -390,15 +398,18 @@ public final class ModeTest {
                     Engine.Session spec = model>=8 ? session(model,4096,mode,0,"off") :
                             session(model, 8192, mode, 2048, model == 6 ? "low" : "on");
                     Engine.parameters(env, spec, projector, images);
-                    check(model == ModelStore.QWEN4 && n <= 3, "Image count or model");
-                    check(env.get("CB_MMPROJ").equals("/test/" + ModelStore.FILES[ModelStore.PROJECTOR]), "Projection path");
+                    check(allowed, "Image count, model or projector");
+                    check(env.get("CB_MMPROJ").equals("/test/" + ModelStore.FILES[component]), "Projection path");
+                    check((model==ModelStore.GEMMA?"70":"8").equals(env.get("CB_IMAGE_MIN_TOKENS")), "Minimum image tokens");
+                    check((model==ModelStore.GEMMA?"280":"512").equals(env.get("CB_IMAGE_TOKENS")), "Maximum image tokens");
                     check(env.get("CB_IMAGES").split(":").length == n, "Number of paths");
                     check("0".equals(env.get("GGML_HEXAGON_NHMX")), "Image arithmetic");
                     if (n == 3) check(env.get("CB_IMAGES").equals("/test/1.jpg:/test/2.jpg:/test/3.jpg"), "Image order");
                 } catch (IOException expected) {
-                    check(model != ModelStore.QWEN4 || n > 3, "Expected image input to succeed");
+                    check(!allowed, "Expected image input to succeed");
                 }
             }
+          }
         }
     }
 

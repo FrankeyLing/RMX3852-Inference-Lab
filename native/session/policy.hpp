@@ -27,6 +27,21 @@ constexpr Model models[] = {
 constexpr int flash_id=11;
 constexpr const char *table_name="Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf";
 constexpr int64_t table_file_bytes=11520258240LL;
+struct VisionSpec {
+    const char *file;
+    int64_t bytes;
+    int embedding, min_tokens, max_tokens;
+    bool gemma;
+};
+inline VisionSpec vision_spec(int model) {
+    switch (model) {
+        case 3: return {"mmproj-Qwen3.5-4B-F16.gguf",672423616,2560,8,512,false};
+        case 4:
+        case 7: return {"mmproj-Qwen3.5-9B-F16.gguf",918166080,4096,8,512,false};
+        case 5: return {"mmproj-gemma-4-E4B-it-F16.gguf",990372672,2560,70,280,true};
+        default: throw Invalid{"此模型不支持图片问答。"};
+    }
+}
 inline string basename_of(const string &path) {
     return path.substr(path.find_last_of('/') + 1);
 }
@@ -170,12 +185,14 @@ inline Config parse(const char *const *args, Options options) {
     }
     const bool images = options.count("CB_IMAGES") != 0;
     if (images) {
-        if (i!=3 || basename_of(take("CB_MMPROJ"))!="mmproj-Qwen3.5-4B-F16.gguf")
+        const auto spec=vision_spec(i);
+        const string projector=take("CB_MMPROJ");
+        if (projector.front()!='/' || basename_of(projector)!=spec.file)
             throw Invalid{"图片识别组件与模型不匹配。"};
         take("CB_IMAGES");
         require("CB_VISION_DEVICE","CPU");
-        require("CB_IMAGE_MIN_TOKENS","8");
-        require("CB_IMAGE_TOKENS","512");
+        require("CB_IMAGE_MIN_TOKENS",to_string(spec.min_tokens));
+        require("CB_IMAGE_TOKENS",to_string(spec.max_tokens));
     }
 #ifndef CB_COMPARE
     if (!cpu && m.layers) require("CB_ACCEL_LAYERS",to_string(m.layers));

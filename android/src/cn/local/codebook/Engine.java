@@ -24,6 +24,7 @@ public final class Engine {
     static final int QWEN9_LAYERS=14, GEMMA_LAYERS=21, HORIZON_LAYERS=14;
     static final String VISION_DEVICE="CPU";
     static final int VISION_MIN_TOKENS=8, VISION_MAX_TOKENS=512;
+    static final int GEMMA_VISION_MIN_TOKENS=70, GEMMA_VISION_MAX_TOKENS=280;
     static final class Plan {
         final int batch,ubatch,threads,layers;
         final boolean host,cpu;
@@ -193,12 +194,13 @@ public final class Engine {
             if(projector!=null)throw new IOException("纯文字提问不加载图片识别组件。");
             return;
         }
-        if(model!=ModelStore.QWEN4||images.size()>3)
-            throw new IOException("请使用 Qwen3.5-4B 并选择一至三张图片。");
+        int component=ModelStore.projectorFor(model);
+        if(component<0)throw new IOException("此模型不支持图片。");
+        if(images.size()>3)throw new IOException("每次最多发送三张图片。");
         if(projector==null||!projector.isFile()||!projector.isAbsolute()||!projector.canRead()||
-                !ModelStore.FILES[ModelStore.PROJECTOR].equals(projector.getName())||
-                projector.length()!=ModelStore.SIZES[ModelStore.PROJECTOR])
-            throw new IOException("请先导入图片识别组件。");
+                !ModelStore.FILES[component].equals(projector.getName())||
+                projector.length()!=ModelStore.SIZES[component])
+            throw new IOException("请先导入与当前模型匹配的图片识别组件。");
         StringJoiner paths=new StringJoiner(":");
         for(File image:images){
             if(image==null||!image.isAbsolute()||image.getPath().contains(":")||!image.isFile()||
@@ -217,8 +219,9 @@ public final class Engine {
         env.put("CB_MMPROJ",projector.getAbsolutePath());
         env.put("CB_IMAGES",paths.toString());
         env.put("CB_VISION_DEVICE",VISION_DEVICE);
-        env.put("CB_IMAGE_TOKENS",Integer.toString(VISION_MAX_TOKENS));
-        env.put("CB_IMAGE_MIN_TOKENS",Integer.toString(VISION_MIN_TOKENS));
+        boolean gemma=model==ModelStore.GEMMA;
+        env.put("CB_IMAGE_TOKENS",Integer.toString(gemma?GEMMA_VISION_MAX_TOKENS:VISION_MAX_TOKENS));
+        env.put("CB_IMAGE_MIN_TOKENS",Integer.toString(gemma?GEMMA_VISION_MIN_TOKENS:VISION_MIN_TOKENS));
     }
 
     public interface Listener {
@@ -350,11 +353,12 @@ public final class Engine {
 
     static byte[] prompt(Session cfg,List<String[]> turns,String q,boolean visual) throws IOException {
         int model=cfg.model;
-        if(visual&&model!=ModelStore.QWEN4)throw new IOException("此模型不支持图片。");
+        if(visual&&!ModelStore.supportsImages(model))throw new IOException("此模型不支持图片。");
         if(q==null||q.trim().isEmpty()||q.length()>2000000||q.indexOf('\0')>=0)
             throw new IOException("问题为空、过长或包含空字符。");
-        // In vision mode the native tokenizer treats the question as literal text.
-        if(visual)return q.getBytes(StandardCharsets.UTF_8);
+        // The native image path supplies each model's role and media tokens.
+        // Gemma's template trims each text item before joining it to the images.
+        if(visual)return (model==ModelStore.GEMMA?q.trim():q).getBytes(StandardCharsets.UTF_8);
         boolean enabled=cfg.budget>0;
         String head=model==LFM3?"<|startoftext|>":model==0?"<s>":"";
         String user="<|im_start|>user\n",end="<|im_end|>\n";

@@ -243,8 +243,8 @@ struct Session {
         const int threads = number(argv[6], 1, 128);
         const Text type(argv[7]);
         if (type != "q8_0" && type != "f16") throw Error{"缓存格式无效。"};
-        if (const char *images = std::getenv("CB_IMAGES"); images && *images) {
-            vision = std::make_unique<Vision>(images);
+        if (config.images) {
+            vision = std::make_unique<Vision>(std::getenv("CB_IMAGES"),cb_policy::vision_spec(config.model),!config.budget);
         }
         if (!cpu) devices[0] = get_device(device);
         std::fprintf(stderr, "session device=%s threads=%d ctx=%d batch=%d ubatch=%d cache=%s\n",
@@ -678,7 +678,8 @@ int main(int argc, char ** argv) {
         if (stat(argv[1], &info) || !S_ISREG(info.st_mode) || info.st_size != cb_policy::models[config.model].size)
             throw Error{"模型大小与选择的模型不符。"};
         if (config.images) {
-            if (stat(std::getenv("CB_MMPROJ"),&info) || !S_ISREG(info.st_mode) || info.st_size!=672423616)
+            if (stat(std::getenv("CB_MMPROJ"),&info) || !S_ISREG(info.st_mode) ||
+                info.st_size!=cb_policy::vision_spec(config.model).bytes)
                 throw Error{"视觉投影文件大小无效。"};
             if (Text(argv[2])=="HTP0") {
                 for (const char *name : {"GGML_HEXAGON_NHMX","GGML_HEXAGON_FA_SELECT","GGML_HEXAGON_MM_SELECT"}) {

@@ -69,6 +69,42 @@ static void verify_policy_limits(const std::string &flag) {
             auto invalid=[&](const Options &opt){
                 try { parse(args,opt); assert(false); } catch(const Invalid &){ ++rejected; }
             };
+            auto image_cases=[&](const Options &text) {
+                const bool enabled=i==3 || i==4 || i==5 || i==7;
+                const char *file=i==5 ? "mmproj-gemma-4-E4B-it-F16.gguf" :
+                    i==3 ? "mmproj-Qwen3.5-4B-F16.gguf" : "mmproj-Qwen3.5-9B-F16.gguf";
+                Options img=text;
+                if (string(args[2])!="CPU") img["CB_SAFE_HOST"]="1";
+                img["CB_IMAGES"]="/cache/image.png";
+                img["CB_VISION_DEVICE"]="CPU";
+                img["CB_IMAGE_MIN_TOKENS"]=i==5?"70":"8";
+                img["CB_IMAGE_TOKENS"]=i==5?"280":"512";
+                img["CB_MMPROJ"]=string("/files/")+file;
+                if (!enabled) { invalid(img); return; }
+                const auto spec=vision_spec(i);
+                assert(spec.bytes==(i==5?990372672:i==3?672423616:918166080));
+                assert(spec.gemma==(i==5) && spec.embedding==((i==4||i==7)?4096:2560));
+                auto camera=parse(args,img);
+                assert(camera.images && !camera.budget && camera.accepts("show <|image|>",512));
+                assert(!camera.accepts("",512) && !camera.accepts("q",ctx));
+                ++accepted;
+                auto on=img;
+                on["CB_THINK_BUDGET"]="2048"; on["CB_EFFORT"]="on"; on["CB_NO_THINK"]="0";
+                assert(parse(args,on).accepts("raw question",2560));
+                ++accepted;
+                for (auto wrong : {"mmproj-Qwen3.5-4B-F16.gguf","mmproj-Qwen3.5-9B-F16.gguf",
+                                   "mmproj-gemma-4-E4B-it-F16.gguf","mmproj-F16.gguf"}) {
+                    if (string(wrong)==file) continue;
+                    auto bad=img; bad["CB_MMPROJ"]=string("/files/")+wrong; invalid(bad);
+                }
+                for (auto bad_pair : Options{{"CB_MMPROJ",file},{"CB_VISION_DEVICE","HTP0"},
+                      {"CB_IMAGE_MIN_TOKENS",i==5?"8":"70"},{"CB_IMAGE_TOKENS",i==5?"512":"280"},
+                      {"CB_IMAGES",""}}) {
+                    auto bad=img; bad[bad_pair.first]=bad_pair.second; invalid(bad);
+                    bad.erase(bad_pair.first); invalid(bad);
+                }
+            };
+            image_cases(base);
             for (const auto &pair : base) {
                 if (pair.first=="CB_DEBUG_LIMITS") continue; // Optional flag.
                 auto changed=base;
@@ -146,6 +182,7 @@ static void verify_policy_limits(const std::string &flag) {
                 args[4]="128";args[5]="64";args[6]="4";
                 if (i>=7) { invalid(cpu); continue; }
                 assert(parse(args,cpu).model==i);++accepted;
+                image_cases(cpu);
                 args[3]="49152"; cpu["CB_CONTEXT"]="49152";invalid(cpu);
             }
         }

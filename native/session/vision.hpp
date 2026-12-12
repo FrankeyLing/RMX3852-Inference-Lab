@@ -21,6 +21,7 @@ struct Vision {
     VISION_API(mtmd_init_from_file);
     VISION_API(mtmd_free);
     VISION_API(mtmd_decode_use_mrope);
+    VISION_API(mtmd_decode_use_non_causal);
     VISION_API(mtmd_support_vision);
     VISION_API(mtmd_helper_log_set);
     VISION_API(mtmd_helper_init_opt_default);
@@ -45,10 +46,9 @@ struct Vision {
     std::unique_ptr<mtmd_context, decltype(&::mtmd_free)> projector{nullptr, mtmd_free};
     std::vector<Bitmap> pictures;
     std::vector<Text> paths;
-    Text model_path, device = "CPU";
-    int max_tokens = 512;
-    int min_tokens = 8;
-    bool direct = false;
+    Text model_path;
+    const cb_policy::VisionSpec spec;
+    const bool direct;
     double load_ms = 0, eval_ms = 0;
     size_t image_tokens = 0;
     llama_pos positions = 0;
@@ -63,7 +63,8 @@ struct Vision {
     static constexpr size_t max_bytes = 16 * 1024 * 1024;
     static constexpr const char *bad_file = "图片路径无效或文件无法读取，请重新选择图片。";
 
-    explicit Vision(const Text &list) {
+    Vision(const Text &list, cb_policy::VisionSpec profile, bool no_thinking) :
+            spec(profile), direct(no_thinking) {
         const char *path = std::getenv("CB_MMPROJ");
         if (!path || !*path) throw Error{"图片问答需要对应的视觉投影模型。"};
         model_path = path;
@@ -77,12 +78,6 @@ struct Vision {
             if (end == Text::npos) break;
             p = end + 1;
         }
-        if (const char *value = std::getenv("CB_VISION_DEVICE")) device = value;
-        if (device != "CPU" && device != "HTP0" && device != "GPUOpenCL")
-            throw Error{"视觉编码设备无效。"};
-        if (const char *value = std::getenv("CB_IMAGE_TOKENS")) max_tokens = number(value, 64, 2048);
-        if (const char *value = std::getenv("CB_IMAGE_MIN_TOKENS")) min_tokens = number(value, 8, max_tokens);
-        if (const char *value = std::getenv("CB_NO_THINK")) direct = !std::strcmp(value, "1");
     }
 
     Bitmap read_image(const Text &path, size_t serial) {
@@ -114,25 +109,28 @@ struct Vision {
         const auto start = Clock::now();
         char arch[96]{};
         if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) <= 0 ||
-            std::strcmp(arch, "qwen35") != 0)
-            throw Error{"请为图片问答选择千问 3.5 视觉模型。"};
+            std::strcmp(arch, spec.gemma ? "gemma4" : "qwen35") != 0 ||
+            llama_model_n_embd(model) != spec.embedding)
+            throw Error{"语言模型的架构或嵌入维度与图片识别组件不匹配。"};
         mtmd_helper_log_set([](ggml_log_level level, const char *, void *) {
             if (level == GGML_LOG_LEVEL_ERROR) std::fputs("vision library error\n", stderr);
         }, nullptr);
         auto params = mtmd_context_params_default();
-        params.use_gpu = device != "CPU";
-        params.device = params.use_gpu ? ggml_backend_dev_by_name(device.c_str()) : nullptr;
-        if (params.use_gpu && !params.device) throw Error{"未找到指定的视觉编码设备。"};
+        params.use_gpu = false; // The launch policy requires CB_VISION_DEVICE=CPU.
+        params.device = nullptr;
         params.n_threads = threads;
         params.warmup = false;
         params.print_timings = false;
-        params.image_max_tokens = max_tokens;
-        params.image_min_tokens = min_tokens;
-        params.batch_max_tokens = max_tokens;
-        std::fprintf(stderr, "vision loading device=%s threads=%d min_tokens=%d max_tokens=%d images=%zu\n",
-                device.c_str(), threads, min_tokens, max_tokens, paths.size());
+        params.image_max_tokens = spec.max_tokens;
+        params.image_min_tokens = spec.min_tokens;
+        params.batch_max_tokens = spec.max_tokens;
+        std::fprintf(stderr, "vision loading device=CPU threads=%d min_tokens=%d max_tokens=%d images=%zu\n",
+                threads, spec.min_tokens, spec.max_tokens, paths.size());
         projector.reset(mtmd_init_from_file(model_path.c_str(), model, params));
-        if (!projector || !mtmd_support_vision(projector.get()) || !mtmd_decode_use_mrope(projector.get()))
+        // Gemma 4 E4B uses one position per embedding and causal attention. Qwen uses M-RoPE.
+        if (!projector || !mtmd_support_vision(projector.get()) ||
+            mtmd_decode_use_mrope(projector.get()) != !spec.gemma ||
+            mtmd_decode_use_non_causal(projector.get(), nullptr))
             throw Error{"无法载入视觉模型，请确认语言模型和视觉投影文件配套，并检查可用内存。"};
         for (const auto &path : paths) pictures.push_back(read_image(path, pictures.size() + 1));
         load_ms = ms(start);
@@ -144,9 +142,11 @@ struct Vision {
             throw Reject{"请输入图片问题并设置回答长度。"};
         // The projector inserts its own vision delimiters. Parse only the
         // template as special tokens. The user question remains literal.
-        const Text before = "<|im_start|>user\n";
-        const Text after = Text("<|im_end|>\n<|im_start|>assistant\n") +
-                           (direct ? "<think>\n\n</think>\n\n" : "<think>\n");
+        const Text before = spec.gemma
+            ? (direct ? "<bos><|turn>user\n" : "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\n")
+            : "<|im_start|>user\n";
+        const Text after = spec.gemma ? "<turn|>\n<|turn>model\n"
+            : Text("<|im_end|>\n<|im_start|>assistant\n") + (direct ? "<think>\n\n</think>\n\n" : "<think>\n");
         const mtmd_input_text head{before.data(), before.size(), false, true};
         const mtmd_input_text body{question.data(), question.size(), false, false};
         const mtmd_input_text tail{after.data(), after.size(), false, true};
@@ -162,7 +162,7 @@ struct Vision {
         const size_t total = mtmd_helper_get_n_tokens(chunks.get());
         const llama_pos span = mtmd_helper_get_n_pos(chunks.get());
         const size_t count = mtmd_input_chunks_size(chunks.get());
-        if (!count || !total || span <= 0 || size_t(span) > total)
+        if (!count || !total || span <= 0 || size_t(span) > total || (spec.gemma && size_t(span)!=total))
             throw Error{"图像位置计算异常。"};
         if (total + uint64_t(limit) > uint64_t(capacity))
             throw Reject{"上下文不足：图文输入 " + to_string(total) + " 个词元，预留输出 " +

@@ -110,7 +110,7 @@ public final class MainActivity extends Activity {
     void availableModel(int preferred){
         int choice=ModelStore.isModel(preferred)?preferred:chats.selected();
         if(!ModelStore.included(this,choice))choice=0;
-        if(!pictures.isEmpty())choice=ModelStore.QWEN4;
+        if(!pictures.isEmpty())choice=model;
         else if(!new ModelStore(this,choice).ready()){
             for(int i=0;i<ModelStore.COUNT;i++){
                 if(ModelStore.isModel(i)&&new ModelStore(this,i).ready()){choice=i;break;}
@@ -242,8 +242,9 @@ public final class MainActivity extends Activity {
     void state(){
         boolean ok=models.ready();
         focus.setEnabled(!busy);
-        photo.setVisibility(model==ModelStore.QWEN4?View.VISIBLE:View.GONE);photo.setEnabled(!busy);
-        input.setHint(model==ModelStore.QWEN4?"输入问题，或添加一至三张图片…":"输入问题，或添加本机文本文件…");
+        boolean visual=ModelStore.supportsImages(model);
+        photo.setVisibility(visual?View.VISIBLE:View.GONE);photo.setEnabled(!busy);
+        input.setHint(visual?"输入问题，或添加一至三张图片…":"输入问题，或添加本机文本文件…");
         updatePictures();
         String label=importing?"正在准备模型":busy?"正在本机运行…":ok?(engine.loaded()?"●  已载入  ·  ":"●  本机就绪  ·  ")+String.format(Locale.CHINA,"%,d",window):"等待导入";
         status.setText(debugLimits?"调试  ·  "+label.replace("●  ",""):label);
@@ -266,7 +267,7 @@ public final class MainActivity extends Activity {
             for(int i=0;i<ModelStore.FILES.length;i++)if(ModelStore.included(this,i)){
                 space(body,12);TextView file=text(ModelStore.FILES[i],13,INK,true);file.setTextIsSelectable(true);body.addView(file);
             }
-            space(body,10);body.addView(text("用 Qwen3.5-4B 看图时，请一并导入图片识别组件。",13,MUTED,false));
+            space(body,10);body.addView(text("看图时，请一并导入所选模型配套的图片识别组件。",13,MUTED,false));
             space(body,22);TextView choose=action("选择模型文件","选择模型文件",16,v->pick());
             choose.setTextColor(WHITE);choose.setBackground(shape(GREEN,15,0));body.addView(choose,params(F,52));
             body.addView(action("检查本机目录","检查本机目录",14,v->importExtras(true)),params(F,44));return;
@@ -278,8 +279,8 @@ public final class MainActivity extends Activity {
             sample("解释生活现象","为什么天空有时会变红？",3);
             sample("写一个函数","找出一行像素中连续非零的区间",0);
             sample("概括文章","提炼主要观点和依据",5);
-            if(model==ModelStore.QWEN4){
-                boolean ready=new ModelStore(this,ModelStore.PROJECTOR).ready();
+            if(ModelStore.supportsImages(model)){
+                boolean ready=new ModelStore(this,ModelStore.projectorFor(model)).ready();
                 String title=ready?"选择图片提问":"导入图片识别组件";
                 body.addView(action(title,title,14,v->pickImages()),params(F,42));
             }
@@ -442,7 +443,7 @@ public final class MainActivity extends Activity {
     }
     void send(){
         String q=input.getText().toString().trim();
-        if(q.isEmpty()&&model==ModelStore.QWEN4&&!pictures.isEmpty())q="请按顺序描述图片中的内容。";
+        if(q.isEmpty()&&ModelStore.supportsImages(model)&&!pictures.isEmpty())q="请按顺序描述图片中的内容。";
         sendTurn(q,"","");
     }
     final class LiveReply implements Engine.Listener {
@@ -490,13 +491,13 @@ public final class MainActivity extends Activity {
         if(busy)return;
         if(!models.ready()){show();toast("模型文件已变化，请重新校验。");return;}
         if(q.isEmpty()){toast("请先输入问题");return;}
-        if(!pictures.isEmpty()&&model!=ModelStore.QWEN4){toast("请切换到 Qwen3.5-4B 后发送图片。");return;}
+        if(!pictures.isEmpty()&&!ModelStore.supportsImages(model)){toast("当前模型无法发送图片。");return;}
         final ChatStore.Options request;
         try{request=new ChatStore.Options(model,window,max,mode,cpu,thinking,budget,effort,debugLimits);}
         catch(IllegalArgumentException e){toast(e.getMessage());return;}
         final List<File> images=new ArrayList<>();
-        if(model==ModelStore.QWEN4)for(Pictures p:pictures)images.add(p.file);
-        ModelStore vision=images.isEmpty()?null:new ModelStore(this,ModelStore.PROJECTOR);
+        for(Pictures p:pictures)images.add(p.file);
+        ModelStore vision=images.isEmpty()?null:new ModelStore(this,ModelStore.projectorFor(model));
         if(vision!=null&&!vision.ready()){pickImages();return;}
         final File projector=vision==null?null:vision.file();
         main.removeCallbacks(idle);hideInput();input.setText("");notice.setVisibility(View.GONE);
@@ -544,7 +545,7 @@ public final class MainActivity extends Activity {
             if(!thought.isEmpty())turn.put("thinking",thought).put("thinking_tokens",output.thoughtTokens)
                     .put("thinking_budget",activeBudget);
             if(!source.isEmpty())turn.put("source",source).put("query",query);
-            if(model==ModelStore.QWEN4&&!pictures.isEmpty()){
+            if(!pictures.isEmpty()){
                 turn.put("images",pictures.size());
                 Pictures.discard(pictures);
             }
@@ -715,7 +716,11 @@ public final class MainActivity extends Activity {
             for(int i=0;i<ModelStore.COUNT;i++){
                 if(!ModelStore.isModel(i)||!ModelStore.included(MainActivity.this,i))continue;
                 boolean ready=new ModelStore(MainActivity.this,i).ready();
-                String note=!ready?"  ·  待导入":i==ModelStore.QWEN4?"  ·  支持图片":"";
+                String note=ready?"":"  ·  待导入";
+                if(ready&&ModelStore.supportsImages(i)){
+                    boolean installed=new ModelStore(MainActivity.this,ModelStore.projectorFor(i)).ready();
+                    note=installed?"  ·  支持图片":"  ·  待导入图片组件";
+                }
                 RadioButton item=radio(modelsGroup,100+i,ModelStore.label(i)+note,false);
                 item.setEnabled(ready||i==model);
             }
@@ -750,7 +755,7 @@ public final class MainActivity extends Activity {
             modelsGroup.setOnCheckedChangeListener((g,id)->{
                 int choice=id-100;
                 if(changing||choice==active||!ModelStore.isModel(choice))return;
-                if(!pictures.isEmpty()&&choice!=ModelStore.QWEN4){
+                if(!pictures.isEmpty()&&choice!=model){
                     changing=true;modelsGroup.check(100+active);changing=false;
                     toast("草稿中有图片，请先移除图片再切换模型。");return;
                 }
@@ -787,8 +792,8 @@ public final class MainActivity extends Activity {
                 attention.check(options.mode.sparse?QUICK:FULL);
                 dual.setChecked(options.mode.joint);compatible.setChecked(options.cpu);
                 think.setChecked(options.thinking);
-                visual.setVisibility(id==ModelStore.QWEN4?View.VISIBLE:View.GONE);
-                if(id==ModelStore.QWEN4)visual.setText(new ModelStore(MainActivity.this,ModelStore.PROJECTOR).ready()?
+                visual.setVisibility(ModelStore.supportsImages(id)?View.VISIBLE:View.GONE);
+                if(ModelStore.supportsImages(id))visual.setText(new ModelStore(MainActivity.this,ModelStore.projectorFor(id)).ready()?
                     "图片识别组件已就绪。带图提问时，模型只读取本轮图片和问题。":"看图前，请导入图片识别组件。");
             }finally{changing=false;}
             refresh();
@@ -908,7 +913,7 @@ public final class MainActivity extends Activity {
                 ChatStore.Options chosen=form.value();
                 if(chosen.model!=form.modelsGroup.getCheckedRadioButtonId()-100)
                     throw new IllegalArgumentException("请重新选择模型。");
-                if(!pictures.isEmpty()&&chosen.model!=ModelStore.QWEN4)
+                if(!pictures.isEmpty()&&chosen.model!=model)
                     throw new IllegalArgumentException("请先移除草稿中的图片。");
                 if(chosen.model!=model&&!new ModelStore(this,chosen.model).ready())
                     throw new IllegalArgumentException("所选模型文件已变化，请检查本机目录。");
@@ -955,10 +960,11 @@ public final class MainActivity extends Activity {
         try{startActivityForResult(i,request);}catch(ActivityNotFoundException e){toast("本机无法打开文件选择器。");}
     }
     void pickImages(){
-        if(busy||model!=ModelStore.QWEN4)return;
-        if(!new ModelStore(this,ModelStore.PROJECTOR).ready()){
+        if(busy||!ModelStore.supportsImages(model))return;
+        int projector=ModelStore.projectorFor(model);
+        if(!new ModelStore(this,projector).ready()){
             new AlertDialog.Builder(this).setTitle("导入图片识别组件")
-                .setMessage("请选择与 Qwen3.5-4B 配套的图片识别组件。\n\n"+ModelStore.FILES[ModelStore.PROJECTOR])
+                .setMessage("请选择与 "+ModelStore.TITLES[model]+" 配套的图片识别组件。\n\n"+ModelStore.FILES[projector])
                 .setNegativeButton("取消",null).setPositiveButton("选择文件",(d,i)->pick()).show();
             return;
         }
@@ -967,7 +973,7 @@ public final class MainActivity extends Activity {
     }
     void updatePictures(){
         pictureStrip.removeAllViews();
-        boolean visible=model==ModelStore.QWEN4&&!pictures.isEmpty();
+        boolean visible=ModelStore.supportsImages(model)&&!pictures.isEmpty();
         pictureStrip.setVisibility(visible?View.VISIBLE:View.GONE);
         if(!visible)return;
         LinearLayout row=box(true);
@@ -989,7 +995,7 @@ public final class MainActivity extends Activity {
         pad(note,2,4,0,0);pictureStrip.addView(note,params(F,W));
     }
     void readImages(List<Uri> files){
-        if(model!=ModelStore.QWEN4)return;
+        if(!ModelStore.supportsImages(model))return;
         if(pictures.size()+files.size()>Pictures.MAX_IMAGES){toast("一次最多选择三张图片。");return;}
         busy=importing=true;state();notice.setVisibility(View.VISIBLE);notice.setText("正在准备图片…");
         jobs.execute(()->{

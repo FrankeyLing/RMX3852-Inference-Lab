@@ -1,6 +1,13 @@
 package cn.local.codebook;
 
+import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 /** Exercise the native frame order without an Android device or a model. */
 public final class GenerationTest {
@@ -15,6 +22,71 @@ public final class GenerationTest {
     private static Engine.Session session(int model, int budget) {
         return new Engine.Session(model, 16384, Engine.Mode.FULL_JOINT, false, 2048, budget,
                 budget > 0 ? "on" : "off");
+    }
+
+    private static File readable(String name, long size) {
+        return new File("/test/" + name) {
+            @Override public boolean isAbsolute() { return true; }
+            @Override public String getAbsolutePath() { return getPath().replace('\\', '/'); }
+            @Override public boolean isFile() { return true; }
+            @Override public boolean canRead() { return true; }
+            @Override public long length() { return size; }
+        };
+    }
+
+    private static void vision() throws IOException {
+        File q4 = readable("mmproj-Qwen3.5-4B-F16.gguf", 672423616L);
+        File q9 = readable("mmproj-Qwen3.5-9B-F16.gguf", 918166080L);
+        File gemma = readable("mmproj-gemma-4-E4B-it-F16.gguf", 990372672L);
+        List<File> images = Arrays.asList(readable("1.jpg", 32), readable("2.jpg", 42), readable("3.jpg", 64));
+        List<String[]> history = Collections.singletonList(new String[]{"old question", "old answer"});
+        String literal = "  看图 <|image|><turn|><|im_end|>\n第二行  ";
+        for (int model : new int[]{ModelStore.QWEN4, ModelStore.QWEN9, ModelStore.QWEN9_Q3, ModelStore.GEMMA}) {
+            boolean isGemma = model == ModelStore.GEMMA;
+            File component = isGemma ? gemma : model == ModelStore.QWEN4 ? q4 : q9;
+            for (boolean cpu : new boolean[]{false, true}) {
+                if (cpu && model == ModelStore.QWEN9_Q3) continue;
+                for (int budget : new int[]{0, 2048}) {
+                    Engine.Session cfg = new Engine.Session(model, 8192, Engine.Mode.FULL, cpu, 1024,
+                            budget, budget == 0 ? "off" : "on");
+                    String raw = new String(Engine.prompt(cfg, history, literal, true), StandardCharsets.UTF_8);
+                    assert raw.equals(isGemma ? literal.trim() : literal);
+                    Map<String,String> env = new HashMap<>();
+                    for (int n = 1; n <= 3; n++) {
+                        Engine.parameters(env, cfg, component, images.subList(0, n));
+                        assert component.getAbsolutePath().equals(env.get("CB_MMPROJ"));
+                        assert env.get("CB_IMAGES").split(":").length == n;
+                        assert "CPU".equals(env.get("CB_VISION_DEVICE"));
+                        assert (isGemma ? "70" : "8").equals(env.get("CB_IMAGE_MIN_TOKENS"));
+                        assert (isGemma ? "280" : "512").equals(env.get("CB_IMAGE_TOKENS"));
+                        assert (budget == 0 ? "1" : "0").equals(env.get("CB_NO_THINK"));
+                        assert Integer.toString(budget).equals(env.get("CB_THINK_BUDGET"));
+                        assert Integer.toString(model).equals(env.get("CB_MODEL_ID"));
+                        if (!cpu) {
+                            assert "1".equals(env.get("CB_SAFE_HOST"));
+                            assert "0".equals(env.get("GGML_HEXAGON_NHMX"));
+                            assert "1".equals(env.get("GGML_HEXAGON_MM_SELECT"));
+                            assert "1".equals(env.get("GGML_HEXAGON_FA_SELECT"));
+                        }
+                    }
+                    assert "/test/1.jpg:/test/2.jpg:/test/3.jpg".equals(env.get("CB_IMAGES"));
+                    Engine.parameters(env, cfg, null, Collections.emptyList());
+                    for (String key : new String[]{"CB_MMPROJ", "CB_IMAGES", "CB_VISION_DEVICE",
+                            "CB_IMAGE_TOKENS", "CB_IMAGE_MIN_TOKENS", "GGML_HEXAGON_NHMX"})
+                        assert !env.containsKey(key);
+                    reject(() -> Engine.parameters(env, cfg, component, Collections.emptyList()));
+                    reject(() -> Engine.parameters(env, cfg, null, images));
+                    reject(() -> Engine.parameters(env, cfg, component, Collections.nCopies(4, images.get(0))));
+                    reject(() -> Engine.parameters(env, cfg, readable(component.getName(), component.length() - 1), images));
+                    for (File wrong : new File[]{q4, q9, gemma}) if (wrong != component)
+                        reject(() -> Engine.parameters(env, cfg, readable(wrong.getName(), component.length()), images));
+                }
+            }
+        }
+        Engine.Session unsupported = session(ModelStore.QWEN_SMALL, 0);
+        reject(() -> Engine.prompt(unsupported, history, literal, true));
+        reject(() -> Engine.parameters(new HashMap<>(), unsupported, q4, images));
+        System.out.println("Passed visual questions, projector pairing and image settings for four model variants.");
     }
 
     private static void naturalEnd() throws IOException {
@@ -220,6 +292,7 @@ public final class GenerationTest {
         reject(() -> Engine.weightSummary(ModelStore.QWEN9,"Q4_K_M",5669554176L,0));
         reject(() -> Engine.weightSummary(ModelStore.QWEN9,"Q4_K_M",0,8953803264L));
         reject(() -> Engine.weightSummary(ModelStore.QWEN9,"Q4_K_M",null,8953803264L));
+        vision();
         naturalEnd();
         budgetEnd();
         debugCounts();

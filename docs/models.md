@@ -19,7 +19,9 @@
 | 本机重建 | [`Qwen4-9B-Preview-Q3_K_M.gguf`](../tools/qwen4_preview/README.md) | 4,554,653,120 | `6666af802e83` |
 | 原版分片 1 | [`Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf) | 9,752,076,384 | `4356054864a5` |
 | 原版分片 2 | [`Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf) | 11,520,258,240 | `419b93856e79` |
-| 图片识别 | [`mmproj-F16.gguf`](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/blob/e87f176479d0855a907a41277aca2f8ee7a09523/mmproj-F16.gguf) | 672,423,616 | `cd88edcf8d03` |
+| 千问 3.5-4B 图片识别 | [`mmproj-F16.gguf`](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/blob/e87f176479d0855a907a41277aca2f8ee7a09523/mmproj-F16.gguf) | 672,423,616 | `cd88edcf8d03` |
+| 千问 3.5-9B 图片识别 | [`mmproj-F16.gguf`](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/blob/3885219b6810b007914f3a7950a8d1b469d598a5/mmproj-F16.gguf) | 918,166,080 | `f70dc3509053` |
+| Gemma 4 E4B 图片识别 | [`mmproj-F16.gguf`](https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/blob/bfc15c382204943c3a8fff0c750b94ae2364d7a3/mmproj-F16.gguf) | 990,372,672 | `ddf46c21d707` |
 
 ## 权重平均位数
 
@@ -70,7 +72,7 @@
 
 ## 普通模式下的思考设置
 
-「思考模式」默认关闭。下表列出了支持思考的模型在生成时使用的标记。带图片的提问也会使用千问的思考开关。千问 3.8 和千问 4 剪枝版固定关闭思考，使用 4,096 个词元的窗口和单设备完整注意力。
+「思考模式」默认关闭。下表列出了支持思考的模型在生成时使用的标记。带图提问沿用当前模型的思考设置。千问 3.8 和千问 4 剪枝版固定关闭思考，使用 4,096 个词元的窗口和单设备完整注意力。
 
 | 模型 | 启用方式 | 模型原生强度 |
 |---|---|---|
@@ -93,7 +95,15 @@
 
 ## 图片问答
 
-看图需要同时导入 `Qwen3.5-4B-Q4_K_M.gguf` 和 `mmproj-F16.gguf`。应用会按内容识别视觉组件，导入后使用的内部文件名为 `mmproj-Qwen3.5-4B-F16.gguf`。点「图片」可以按顺序添加一至三张图。应用会按照片方向旋转原图，长边最多保留 1,024 个像素。识别密集小字时可以先裁剪需要阅读的区域。
+看图需要导入语言模型和配套的视觉组件。三个下载页的文件都叫 `mmproj-F16.gguf`，下载时请分目录保存，以免覆盖。应用会按内容识别组件，通过校验后就在模型名称旁显示「支持图片」。千问 3.5 九十亿参数版的两档量化共用一份组件。
+
+| 模型 | 应用目录中的视觉组件文件名 |
+|---|---|
+| `Qwen3.5-4B` | `mmproj-Qwen3.5-4B-F16.gguf` |
+| `Qwen3.5-9B`（`Q4_K_M`、`Q3_K_M`） | `mmproj-Qwen3.5-9B-F16.gguf` |
+| `Gemma-4-E4B-it` | `mmproj-gemma-4-E4B-it-F16.gguf` |
+
+点「图片」可以按顺序添加一至三张图。应用会按照片方向旋转原图，长边最多保留 1,024 个像素。识别密集小字时可以先裁剪需要阅读的区域。
 
 模型只读取本轮附图和本轮问题。历史会保留文字和图片数量。追问如果涉及原图细节，请重新附图。纯文字追问会重用已有的对话内容。
 

@@ -12,21 +12,23 @@ import java.security.MessageDigest;
 public final class ModelStore {
     interface Progress { void update(int percent); }
 
-    // Language model ids are stored in conversations. Keep the projection file
-    // last: its validation record is keyed by digest, not by catalog position.
+    // Language model ids are stored in conversations. Auxiliary files follow
+    // the selectable entries, and are verified independently by digest.
     static final int QWEN_SMALL=2, QWEN4=3, QWEN9=4, GEMMA=5, HORIZON=6, QWEN9_Q3=7, QWEN27=8, V3=9, PREVIEW=10;
-    static final int FLASH=11, TABLE=12, PROJECTOR=13, COUNT=TABLE;
+    static final int FLASH=11, TABLE=12, PROJECTOR=13, PROJECTOR_QWEN9=14, PROJECTOR_GEMMA=15, COUNT=TABLE;
     static final String[] TITLES={"MiniCPM5-2B","LFM3-1.7B","Qwen3.5-0.8B",
         "Qwen3.5-4B","Qwen3.5-9B","Gemma-4-E4B-it","K2-Horizon-7B","Qwen3.5-9B","Qwen3.8-27B","Qwen4-9B-A3B v3","Qwen4-9B Preview · 重建",
-        "Qwen4-35B-A3B · 原版","Qwen4-35B-A3B · 词组嵌入表","Qwen3.5-4B 图片识别组件"};
+        "Qwen4-35B-A3B · 原版","Qwen4-35B-A3B · 词组嵌入表","Qwen3.5-4B 图片识别组件",
+        "Qwen3.5-9B 图片识别组件","Gemma-4-E4B-it 图片识别组件"};
     static final String[] FILES={"MiniCPM5-2B-Q4_K_M.gguf","LFM3-1.7B-Q4_K_M.gguf","Qwen3.5-0.8B-Q4_0.gguf",
         "Qwen3.5-4B-Q4_K_M.gguf","Qwen3.5-9B-Q4_K_M.gguf","gemma-4-E4B-it-Q4_K_M.gguf",
         "K2-Horizon-7B-Q4_K_M.gguf","Qwen3.5-9B-Q3_K_M.gguf","Qwen3.8-27B-UD-IQ2_XXS.gguf","Qwen4-9B-A3B-v3-Q3_K_M.gguf",
         "Qwen4-9B-Preview-Q3_K_M.gguf","Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
-        "Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf","mmproj-Qwen3.5-4B-F16.gguf"};
+        "Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf","mmproj-Qwen3.5-4B-F16.gguf",
+        "mmproj-Qwen3.5-9B-F16.gguf","mmproj-gemma-4-E4B-it-F16.gguf"};
     static final long[] SIZES={1561318368L,1099627808L,563036064L,
         2740937888L,5680522464L,4977171584L,5592217984L,4673643744L,7206043648L,4554687616L,4554653120L,
-        9752076384L,11520258240L,672423616L};
+        9752076384L,11520258240L,672423616L,918166080L,990372672L};
     static final String[] HASHES={
         "ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd",
         "3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4",
@@ -41,10 +43,12 @@ public final class ModelStore {
         "6666af802e8301036f3d66ddd3cb1ddc6d4807e787c30404a9629d8d3a49171d",
         "4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee",
         "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
-        "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864"};
+        "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864",
+        "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f",
+        "ddf46c21d7078e95338cfc22306b19b276a29a5ad089023449dd54d4b6170a51"};
     static {
         if(TITLES.length!=FILES.length||FILES.length!=SIZES.length||SIZES.length!=HASHES.length||
-                FILES.length!=PROJECTOR+1)throw new IllegalStateException("模型清单不完整。");
+                FILES.length!=PROJECTOR_GEMMA+1)throw new IllegalStateException("模型清单不完整。");
         for(int i=0;i<FILES.length;i++){
             if(SIZES[i]<=0||!FILES[i].matches("[A-Za-z0-9._+-]+[.]gguf")||!HASHES[i].matches("[a-f0-9]{64}"))
                 throw new IllegalStateException("模型清单有误。"+TITLES[i]);
@@ -58,6 +62,13 @@ public final class ModelStore {
     static boolean isModel(int i){return listed(i)&&i<COUNT;}
     static boolean general(int i){return i>=QWEN4&&i<COUNT;}
     static boolean qwen9(int i){return i==QWEN9||i==QWEN9_Q3;}
+    static int projectorFor(int model){
+        if(model==QWEN4)return PROJECTOR;
+        if(qwen9(model))return PROJECTOR_QWEN9;
+        if(model==GEMMA)return PROJECTOR_GEMMA;
+        return -1;
+    }
+    static boolean supportsImages(int model){return projectorFor(model)>=0;}
     static boolean fourth(int i){return i==V3||i==PREVIEW||i==FLASH;}
     static boolean shard(int i){return i==FLASH||i==TABLE;}
     static boolean included(Context c,int i){
