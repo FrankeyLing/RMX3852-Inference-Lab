@@ -23,12 +23,12 @@ public final class ModeTest {
     }
 
     private static Engine.Session session(int model, int ctx, Engine.Mode mode, int budget, String effort) {
-        return new Engine.Session(model, ctx, mode, false, ctx == 4096 ? 1024 : 4096, budget, effort);
+        return new Engine.Session(model, ctx, mode, model==ModelStore.FLASH, ctx == 4096 ? 1024 : 4096, budget, effort);
     }
 
     private static void matrix() throws IOException {
-        int[] layers = {0, 0, 0, 0, 14, 21, 14, 14, 1, 19, 19};
-        int[] batches = {256, 512, 1024, 512, 256, 256, 256, 256, 256, 256, 256};
+        int[] layers = {0, 0, 0, 0, 14, 21, 14, 14, 1, 19, 19, 0};
+        int[] batches = {256, 512, 1024, 512, 256, 256, 256, 256, 256, 256, 256, 256};
         int total = 0;
         for (int model = 0; model < ModelStore.COUNT; model++) {
             final int id = model;
@@ -42,7 +42,8 @@ public final class ModeTest {
                     continue;
                 }
                 Engine.Session spec = session(model, ctx, mode, 0, "off");
-                check(spec.plan.device().equals("HTP0") && spec.plan.threads == 5, "Accelerator selection");
+                boolean flash=model==ModelStore.FLASH;
+                check(spec.plan.device().equals(flash?"CPU":"HTP0") && spec.plan.threads == (flash?4:5), "Device selection");
                 check(spec.plan.batch == batches[model] &&
                         spec.plan.ubatch == batches[model] / (model == 1 && mode.sparse ? 1 : 2), "Batch sizes");
                 Map<String, String> env = new HashMap<>(), expected = new HashMap<>();
@@ -73,11 +74,14 @@ public final class ModeTest {
                     expected.put("CB_ACCEL_LAYERS", String.valueOf(layers[model]));
                     expected.put("CB_SAFE_HOST", "1");
                 }
-                expected.put("GGML_HEXAGON_MM_SELECT", "3");
-                expected.put("GGML_HEXAGON_FA_SELECT", model == 0 ? "3" : "4");
-                expected.put("GGML_HEXAGON_OPLOWER", "0");
-                if (model != 0) expected.put("GGML_HEXAGON_OPPOLL", "1");
-                if ((model >= 2 && model <= 4) || model >= 7) {
+                if(flash)expected.put("CB_SAFE_HOST","1");
+                else {
+                    expected.put("GGML_HEXAGON_MM_SELECT", "3");
+                    expected.put("GGML_HEXAGON_FA_SELECT", model == 0 ? "3" : "4");
+                    expected.put("GGML_HEXAGON_OPLOWER", "0");
+                    if (model != 0) expected.put("GGML_HEXAGON_OPPOLL", "1");
+                }
+                if (!flash && ((model >= 2 && model <= 4) || model >= 7)) {
                     expected.put("GGML_HEXAGON_GDN_SELECT", "1");
                     expected.put("GGML_HEXAGON_SSM_SELECT", "1");
                 }
@@ -88,7 +92,9 @@ public final class ModeTest {
                 total++;
             }
             for (Engine.Mode mode : Engine.Mode.values()) {
-                if (model < 3 || model >= 7 || mode != Engine.Mode.FULL) {
+                if (model == ModelStore.FLASH && mode == Engine.Mode.FULL) {
+                    reject(() -> new Engine.Session(id,4096,mode,false,1024,0,"off"));
+                } else if (model < 3 || model >= 7 || mode != Engine.Mode.FULL) {
                     reject(() -> new Engine.Session(id, 4096, mode, true, 1024, 0, "off"));
                 } else {
                     Engine.Session cpu = new Engine.Session(id, 4096, mode, true, 1024, 0, "off");
@@ -97,7 +103,7 @@ public final class ModeTest {
                 }
             }
         }
-        check(total == 114, "Incomplete mode matrix");
+        check(total == 115, "Incomplete mode matrix");
         System.out.println("Passed " + total + " model, context, and attention combinations.");
     }
 
@@ -145,10 +151,10 @@ public final class ModeTest {
                         else check(ChatStore.minimumWindow(model, limit, budget) == min, "Minimum supported window");
                         checked++;
                         if (total >= ctx || (model >= 7 && mode != Engine.Mode.FULL) || (model>=8 && budget>0)) {
-                            reject(() -> new Engine.Session(model, ctx, mode, false, limit, budget, effort));
+                            reject(() -> new Engine.Session(model, ctx, mode, model==ModelStore.FLASH, limit, budget, effort));
                             continue;
                         }
-                        Engine.Session spec = new Engine.Session(model, ctx, mode, false, limit, budget, effort);
+                        Engine.Session spec = new Engine.Session(model, ctx, mode, model==ModelStore.FLASH, limit, budget, effort);
                         spec.checkReady(model, mode.name(), budget, effort);
                         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
                         spec.writeRequest(new DataOutputStream(bytes), new byte[]{7, 8});
@@ -162,7 +168,7 @@ public final class ModeTest {
                         reject(() -> spec.checkCounters(limit + 1, 0, 0, limit + 1, 0, 0, 0));
                     }
         }
-        check(checked == 2112, "Output matrix incomplete");
+        check(checked == 2176, "Output matrix incomplete");
         System.out.println("Passed " + checked + " output budget combinations.");
     }
 
@@ -174,10 +180,12 @@ public final class ModeTest {
         File file = new File("synthetic.gguf");
         for (int id = 0; id < ModelStore.COUNT; id++) {
             final int model = id;
+            boolean flash = model == ModelStore.FLASH;
+            if (flash) check(valid == 3120 && invalid == 6120, "Original debug coverage changed");
             check(Arrays.equals(Engine.windows(model, true), windows), "Extended context choices");
             check(Arrays.equals(Engine.windows(model), Engine.windows(model, false)), "Normal context choices");
             Engine.Session base = session(model, 4096, Engine.Mode.FULL, 0, "off");
-            Engine.Session debug = new Engine.Session(model, 4096, Engine.Mode.FULL, false, 1024, 0, "off", true);
+            Engine.Session debug = new Engine.Session(model, 4096, Engine.Mode.FULL, flash, 1024, 0, "off", true);
             check(!base.debug && debug.debug && !base.key(file).equals(debug.key(file)), "Isolate worker keys");
             Map<String,String> env = new HashMap<>();
             Engine.parameters(env, debug, null, Collections.emptyList());
@@ -185,9 +193,10 @@ public final class ModeTest {
             Engine.parameters(env, base, null, Collections.emptyList());
             check(!env.containsKey("CB_DEBUG_LIMITS"), "Switch back to normal");
             for (int ctx : windows) for (Engine.Mode mode : Engine.Mode.values()) {
-                if (model >= 3 && model <= 6 && mode == Engine.Mode.FULL) {
+                if ((flash || model >= 3 && model <= 6) && mode == Engine.Mode.FULL) {
                     Engine.Session cpu = new Engine.Session(model,ctx,mode,true,512,0,"off",true);
                     check(cpu.plan.cpu && cpu.plan.layers == 0 && cpu.ctx == ctx, "Preserve CPU settings");
+                    if (flash) reject(() -> new Engine.Session(model,ctx,mode,false,512,0,"off",true));
                 } else reject(() -> new Engine.Session(model,ctx,mode,true,512,0,"off",true));
                 for (int limit : limits) for (int budget : budgets) {
                     String effort = budget == 0 ? "off" : model == ModelStore.HORIZON ? "medium" : "on";
@@ -200,11 +209,11 @@ public final class ModeTest {
                         check(ChatStore.minimumWindow(model,limit,budget,true) == minimum, "Reserve input space");
                     }
                     if (total >= ctx || model >= 7 && mode != Engine.Mode.FULL || model >= 8 && budget > 0) {
-                        reject(() -> new Engine.Session(model,ctx,mode,false,limit,budget,effort,true));
+                        reject(() -> new Engine.Session(model,ctx,mode,flash,limit,budget,effort,true));
                         invalid++;
                         continue;
                     }
-                    Engine.Session spec = new Engine.Session(model,ctx,mode,false,limit,budget,effort,true);
+                    Engine.Session spec = new Engine.Session(model,ctx,mode,flash,limit,budget,effort,true);
                     check(spec.debug && spec.total == total && spec.ctx == ctx, "Extended session");
                     Engine.parameters(env, spec, null, Collections.emptyList());
                     check("1".equals(env.get("CB_DEBUG_LIMITS")) && Integer.toString(ctx).equals(env.get("CB_CONTEXT"))
@@ -228,14 +237,31 @@ public final class ModeTest {
         reject(() -> new Engine.Session(0,65536,Engine.Mode.FULL,false,8192,0,"off",false));
         reject(() -> new Engine.Session(0,65536,Engine.Mode.FULL,false,512,16384,"on",false));
         reject(() -> new Engine.Session(6,65536,Engine.Mode.FULL,false,512,16384,"on",true));
-        check(valid + invalid == 9240, "Missing debug combinations");
+        check(valid == 3145 && invalid == 6935, "Missing debug combinations");
         System.out.println("Passed debug limits: " + valid + " allowed and " + invalid + " rejected.");
     }
 
     private static void catalog() throws IOException {
         check(!ModelStore.isModel(ModelStore.PROJECTOR), "Projector must not be a language model");
-        check(ModelStore.QWEN9 == 4 && ModelStore.QWEN9_Q3 == 7 && ModelStore.QWEN27==8 && ModelStore.V3==9 && ModelStore.PREVIEW==10 && ModelStore.PROJECTOR == 11,
+        check(ModelStore.QWEN9 == 4 && ModelStore.QWEN9_Q3 == 7 && ModelStore.QWEN27==8 && ModelStore.V3==9 && ModelStore.PREVIEW==10 && ModelStore.FLASH==11 && ModelStore.TABLE==12 && ModelStore.PROJECTOR==13,
                 "Keep existing model identifiers");
+        check(!ModelStore.isModel(ModelStore.TABLE) && !ModelStore.complete(ModelStore.TABLE,true,true),"No standalone table");
+        for(int mask=0;mask<4;mask++)check(ModelStore.complete(11,(mask&1)!=0,(mask&2)!=0)==(mask==3),"Both shards required");
+        for(int id=0;id<ModelStore.FILES.length;id++){
+            check(ModelStore.checkOnImport(id,false)==(id!=11&&id!=12),"Manual flash import");
+            check(ModelStore.checkOnImport(id,true),"Manual catalog");
+            check(Engine.program(id).equals(id==11?"libsession-flash.so":"libsession.so"),"Isolated runtime");
+        }
+        File first=new StubFile("/test/"+ModelStore.FILES[11],ModelStore.SIZES[11]);
+        File second=new StubFile("/other/"+ModelStore.FILES[12],ModelStore.SIZES[12]);
+        String initial=new ModelStore.Pair(first,second,"stamp1","stamp2").key;
+        check(!initial.equals(new ModelStore.Pair(first,second,"stamp1","changed").key),"Second stamp affects reuse");
+        reject(()->new ModelStore.Pair(second,first,"a","b"));
+        reject(()->new ModelStore.Pair(first,null,"a","b"));
+        reject(()->new ModelStore.Pair(first,second,"a",null));
+        reject(()->new ModelStore.Pair(first,new StubFile(second.getPath(),second.length()-1),"a","b"));
+        Engine.weightSummary(11,"UD-IQ1_S",21261327872L,56376690560L);
+        reject(()->Engine.weightSummary(11,"UD-IQ1_S",9741069824L,35896231808L));
         check(ModelStore.FILES[4].equals("Qwen3.5-9B-Q4_K_M.gguf") &&
                 ModelStore.FILES[7].equals("Qwen3.5-9B-Q3_K_M.gguf") && ModelStore.SIZES[7] == 4673643744L &&
                 ModelStore.HASHES[7].equals("8fed90306e4f019e2bf35f3766470b7bc59ea1a9dae00f5ceb20b43cb5514393"),
@@ -366,6 +392,44 @@ public final class ModeTest {
         }
     }
 
+    private static void flash() throws IOException {
+        for(int thermal=-1;thermal<=7;thermal++){
+            boolean allowed=thermal>=0&&thermal<3;
+            check((Engine.flashStopReason(thermal,false)==null)==allowed,"Thermal guard");
+            check(Engine.flashStopReason(thermal,true)!=null,"Low-memory guard");
+        }
+        Engine.Session base=new Engine.Session(11,4096,Engine.Mode.FULL,true,512,0,"off");
+        Engine.Session large=new Engine.Session(11,65536,Engine.Mode.FULL,true,32768,0,"off",true);
+        Engine.checkFlash(base,1,4096,72,30,0,4096);
+        Engine.checkFlash(large,1,4096,72,30,1,65536);
+        reject(()->Engine.checkFlash(large,1,4096,72,30,0,65536));
+        reject(()->Engine.checkFlash(large,1,4096,72,30,1,4096));
+        reject(()->Engine.checkFlash(base,0,4096,72,30,0,4096));
+        reject(()->Engine.checkFlash(base,1,4095,72,30,0,4096));
+        reject(()->Engine.checkFlash(base,1,4096,80,30,0,4096));
+        reject(()->Engine.checkFlash(base,1,4096,72,29,0,4096));
+        Engine.rowSummary(base,16,48,4,2,2,7,5);
+        Engine.rowSummary(base,16,0,1,0,1,9,9);
+        // A 4,096-row cache can service many batches. Test the full legal input and answer.
+        Engine.rowSummary(large,16,1048544,65535,32768,32768,32768,0);
+        Engine.rowSummary(large,0,524288,32768,1,32767,32768,32767);
+        reject(()->Engine.rowSummary(large,0,1048576,65536,32768,32768,32768,0));
+        reject(()->Engine.rowSummary(large,0,1048576,65536,32769,32768,32769,0));
+        reject(()->Engine.rowSummary(base,0,1048560,65535,32768,32768,32768,0));
+        reject(()->Engine.rowSummary(base,16,47,4,2,2,7,5));
+        reject(()->Engine.rowSummary(base,16,48,4,2,2,7,4));
+        reject(()->Engine.rowSummary(base,16,48,4,2,2,1,-1));
+        String reason="无法分配模型上下文，请调小窗口后重试。";
+        for(boolean debug:new boolean[]{false,true}){
+            IOException error = Engine.failure(new Engine.NativeFailure(reason),11,Engine.Mode.FULL,true,
+                    debug,"allocation failed",true);
+            String shown = Engine.flashFailure(error,65536,32768).getMessage();
+            check(shown.contains(reason)&&shown.contains("65,536")&&shown.contains("32,768"),"Explicit window failure");
+        }
+        check(!Engine.flashFailure(new IOException("log /files/test"),65536,32768).getMessage().contains("/files/"),
+                "Do not show worker paths");
+    }
+
     private static void logs() {
         for (String row : new String[]{
             "vision loading device=CPU threads=5 min_tokens=8 max_tokens=512 images=1",
@@ -397,6 +461,7 @@ public final class ModeTest {
         outputLimits();
         debugLimits();
         catalog();
+        flash();
         prompts();
         images();
         check(Arrays.equals(Pictures.scaled(4096, 3072, 1024), new int[]{1024, 768}), "Landscape");

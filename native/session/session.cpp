@@ -28,6 +28,14 @@ extern "C" uint64_t cb_joint_steps();
 #include <sys/stat.h>
 #include <dlfcn.h>
 #include <unistd.h>
+#ifdef CB_FLASH_ONLY
+#include <fcntl.h>
+#include <sys/file.h>
+#include "row_api.h"
+#ifdef CB_EXPERT_ADVICE
+#include "expert_advice.hpp"
+#endif
+#endif
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -87,6 +95,9 @@ void frame(char type, const Text & body) {
     send_all(body.data(), body.size());
 }
 #include "token_counts.hpp"
+#ifdef CB_FLASH_ONLY
+#include "flash.hpp"
+#endif
 
 void receive(void * ptr, size_t left) {
     char * p = static_cast<char *>(ptr);
@@ -118,6 +129,9 @@ bool safe_host() {
     throw Error{"主机兼容模式参数无效。"};
 }
 void logger(ggml_log_level level, const char * text, void *) {
+#ifdef CB_FLASH_ONLY
+    flash::log(text);
+#endif
 #ifdef CB_DEVICE_BENCH
     if (level == GGML_LOG_LEVEL_DEBUG && std::strstr(text, " profile-op ")) std::fputs(text, stderr);
 #endif
@@ -195,6 +209,12 @@ Text extract_text(Text & pending, bool final) {
 }
 
 struct Session {
+#ifdef CB_FLASH_ONLY
+    flash::Pair shards;
+#ifdef CB_EXPERT_ADVICE
+    first_shard::Advice expert;
+#endif
+#endif
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model{nullptr, llama_model_free};
     std::unique_ptr<llama_context, decltype(&llama_free)> ctx{nullptr, llama_free};
     std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch{nullptr, llama_batch_ext_free};
@@ -247,9 +267,19 @@ struct Session {
         }
         std::fprintf(stderr, "session allocation accel_layers=%d safe_host=%d\n", mp.n_gpu_layers, int(safe_host()));
         mp.load_mtp = false;
+#ifdef CB_FLASH_ONLY
+        model.reset(shards.load(argv[1],config.table,mp));
+#else
         mp.lazy_mode = LLAMA_LAZY_MODE_OFF;
         model.reset(llama_model_load_from_file(argv[1], mp));
+#endif
         if (!model) throw Error{"无法载入模型，请检查模型文件和可用内存。"};
+#ifdef CB_FLASH_ONLY
+        shards.configure(model.get());
+#ifdef CB_EXPERT_ADVICE
+        expert.prepare(shards.original,shards.descriptors[0],shards.files[0].c_str(),model.get());
+#endif
+#endif
         vocab = llama_model_get_vocab(model.get());
         if (!vocab || (vocab_size = llama_vocab_n_tokens(vocab)) <= 0) throw Error{"模型词表不可用。"};
         // Match atomic vocabulary controls only, never substrings of ordinary text or code.
@@ -284,6 +314,11 @@ struct Session {
         if (trained > 0 && capacity > trained) throw Error{"设置的上下文窗口超出了模型支持的长度。"};
 
         auto cp = llama_context_default_params();
+#ifdef CB_FLASH_ONLY
+        cp.ctx_type=LLAMA_CONTEXT_TYPE_DEFAULT;
+        cp.moe_cache_size=0;
+        cp.moe_cache_cpu_share=0;
+#endif
         cp.n_ctx = capacity;
         cp.n_batch = step;
         cp.n_ubatch = ubatch;
@@ -303,6 +338,10 @@ struct Session {
         batch.reset(llama_batch_ext_init(ctx.get()));
         if (!mem || !batch) throw Error{"无法创建推理缓存。"};
         capacity = std::min(capacity, int(llama_n_ctx_seq(ctx.get())));
+#ifdef CB_FLASH_ONLY
+        if (capacity != config.ctx) throw Error{"原版实际窗口为 " + to_string(capacity) +
+            " 个词元，未能按所选窗口加载。"};
+#endif
         step = std::min(step, int(llama_n_batch(ctx.get())));
         if (capacity <= 0 || step <= 0) throw Error{"模型上下文参数无效。"};
         cache.reserve(capacity);
@@ -328,6 +367,17 @@ struct Session {
                     expected_bytes = 4543681024ULL; expected_params = 8999892096ULL; break;
             case 10: expected = LLAMA_FTYPE_MOSTLY_Q3_K_M; quant = "Q3_K_M";
                      expected_bytes = 4543648912ULL; expected_params = 8999835008ULL; break;
+#ifdef CB_FLASH_ONLY
+            case cb_policy::flash_id:
+                expected=LLAMA_FTYPE_MOSTLY_IQ1_S; quant="UD-IQ1_S";
+                expected_bytes=21261327872ULL; expected_params=56376690560ULL;
+                ready+=",\"mapped\":1,\"row_capacity\":4096,\"row_bytes\":72,\"skipped\":30";
+                ready+=",\"debug_limits\":"+to_string(int(config.debug_limits));
+#ifdef CB_EXPERT_ADVICE
+                ready+=expert.ready();
+#endif
+                break;
+#endif
         }
         if (!bytes || !params || format != expected ||
             (expected_bytes && (params!=expected_params || bytes!=expected_bytes)))
@@ -437,6 +487,12 @@ struct Session {
     void answer(const Text & prompt, uint32_t limit) {
         if (!config.accepts(prompt,limit)) throw Reject{"消息模板或输出上限与思考设置不匹配。"};
         observe("begin");
+#ifdef CB_FLASH_ONLY
+        shards.start(model.get());
+#ifdef CB_EXPERT_ADVICE
+        expert.start();
+#endif
+#endif
         cb_reset_usage();
         const auto start = Clock::now();
         if (vision) {
@@ -476,6 +532,9 @@ struct Session {
             }
         }
         const auto pre_end = Clock::now();
+#ifdef CB_EXPERT_ADVICE
+        expert.finish_prefill();
+#endif
         generate(start, pre_start, pre_end, input.size(), reused, limit);
     }
 
@@ -559,6 +618,12 @@ struct Session {
             ms(start, first_text), ms(start, first_token), ms(pre_start, pre_end), ms(start, end),
             rate, unsigned(counts.answer_tokens() == answer_limit));
         Text report(summary);
+#ifdef CB_FLASH_ONLY
+        report+=shards.report(model.get(),count-reused+generated-unsigned(counts.answer_tokens()==answer_limit));
+#ifdef CB_EXPERT_ADVICE
+        report+=expert.report();
+#endif
+#endif
         report += ",\"thinking_tokens\":" + to_string(counts.thinking_tokens()) + ",\"thinking_truncated\":" + to_string(forced) +
                   ",\"answer_tokens\":" + to_string(counts.answer_tokens()) + ",\"sparse_layers\":" + to_string(cb_usage(0)) +
                   ",\"joint_layers\":" + to_string(cb_usage(1)) + ",\"joint_steps\":" + to_string(cb_joint_steps());
@@ -603,6 +668,11 @@ int main(int argc, char ** argv) {
     try {
         if (argc != 8) throw Error{"启动参数不完整。"};
         const auto config = cb_policy::parse(argv,cb_policy::collect(environ));
+#ifdef CB_FLASH_ONLY
+        if (config.model!=cb_policy::flash_id)throw Error{"此进程只支持原版分片模型。"};
+#else
+        if (config.model==cb_policy::flash_id)throw Error{"原版模型必须使用独立的按行读取进程。"};
+#endif
         observe("start");
         struct stat info{};
         if (stat(argv[1], &info) || !S_ISREG(info.st_mode) || info.st_size != cb_policy::models[config.model].size)
@@ -630,6 +700,11 @@ int main(int argc, char ** argv) {
         } catch (const Closed &) {}
         llama_backend_free();
         return 0;
+#ifdef CB_EXPERT_ADVICE
+    } catch (const first_shard::Failure &e) {
+        std::fprintf(stderr,"Expert mapping check failed: %s\n",e.what());
+        try {frame('E',"原版模型的专家权重映射或随机读取范围校验失败，推理已停止。");} catch (...) {}
+#endif
     } catch (const cb_policy::Invalid & e) {
         try { frame('E', e.message); } catch (...) {}
     } catch (const Error & e) {

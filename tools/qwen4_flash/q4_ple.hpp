@@ -8,6 +8,9 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
+#ifdef CB_SHARED_IDENTITY
+#include "mapped_file.hpp"
+#endif
 
 struct Q4Rows : FixedRows {
     std::mutex mutex;
@@ -47,6 +50,10 @@ struct Q4Rows : FixedRows {
         struct stat info{};
         if (!data || !path || !limit || limit >= bytes/1024 ||
             stat(path,&info) != 0 || !S_ISREG(info.st_mode) || info.st_size != int64_t(192+bytes)) return false;
+#ifdef CB_SHARED_IDENTITY
+        cb_mapping::Key key{};
+        if (!cb_mapping::identify(path,info,key)) return false;
+#endif
         FILE *f = fopen("/proc/self/smaps","r");
         if (!f) return false;
         const uintptr_t start = reinterpret_cast<uintptr_t>(data);
@@ -62,8 +69,13 @@ struct Q4Rows : FixedRows {
             if (std::sscanf(line,"%lx-%lx %4s %lx %x:%x %lu",&lo,&hi,perm,&offset,&maj,&min,&inode) == 7) {
                 active = lo < end && hi > start;
                 if (!active) continue;
-                if (lo > cursor || hi <= cursor || std::strcmp(perm,"r--s") || maj != major(info.st_dev) ||
-                    min != minor(info.st_dev) || inode != info.st_ino || offset + cursor - lo != 192 + cursor - start) {
+                if (lo > cursor || hi <= cursor || std::strcmp(perm,"r--s") ||
+#ifdef CB_SHARED_IDENTITY
+                    !key.matches(maj,min,inode) ||
+#else
+                    maj != major(info.st_dev) || min != minor(info.st_dev) || inode != info.st_ino ||
+#endif
+                    offset + cursor - lo != 192 + cursor - start) {
                     valid = false;
                     break;
                 }

@@ -109,6 +109,7 @@ public final class MainActivity extends Activity {
     }
     void availableModel(int preferred){
         int choice=ModelStore.isModel(preferred)?preferred:chats.selected();
+        if(!ModelStore.included(this,choice))choice=0;
         if(!pictures.isEmpty())choice=ModelStore.QWEN4;
         else if(!new ModelStore(this,choice).ready()){
             for(int i=0;i<ModelStore.COUNT;i++){
@@ -152,9 +153,9 @@ public final class MainActivity extends Activity {
         if(busy)return;
         ArrayList<ModelStore> waiting=new ArrayList<>();
         for(int j=0;j<ModelStore.FILES.length;j++){
-            if(!ModelStore.listed(j))continue;
+            if(!ModelStore.checkOnImport(j,manual)||!ModelStore.included(this,j))continue;
             ModelStore candidate=new ModelStore(this,j);
-            if(!candidate.ready()&&candidate.hasStaged())waiting.add(candidate);
+            if(!candidate.pieceReady()&&candidate.hasStaged())waiting.add(candidate);
         }
         if(waiting.isEmpty()){if(manual)toast("本机目录中没有待校验的完整文件。");return;}
         if(settingsDialog!=null)settingsDialog.dismiss();
@@ -167,8 +168,21 @@ public final class MainActivity extends Activity {
                 try{entry.verifyStaged(n->progress(name,n));}
                 catch(Exception e){errors.add(name+"　"+errorText(e));}
             }
-            post(()->endImport(-1,errors));
+            boolean split=false;
+            for(ModelStore entry:waiting)split|=ModelStore.shard(entry.index);
+            completeImport(-1,split,false,errors);
         });
+    }
+    void completeImport(int selected,boolean split,boolean fromPicker,List<String> errors){
+        if(split){
+            ModelStore pair=new ModelStore(this,ModelStore.FLASH);
+            if(!pair.ready()){
+                String name=ModelStore.FILES[pair.pieceReady()?ModelStore.TABLE:ModelStore.FLASH];
+                errors.add("千问 4 原版的两份分片必须都通过校验。请补充或重新校验 "+name+"。");
+            }else if(fromPicker&&selected<0)selected=ModelStore.FLASH;
+        }
+        final int preferred=selected;
+        post(()->endImport(preferred,errors));
     }
     void startImport(){
         engine.releaseIdle();busy=importing=true;state();
@@ -249,7 +263,7 @@ public final class MainActivity extends Activity {
         if(!models.ready()&&messages.length()==0){
             scroll.scrollTo(0,0);space(body,24);body.addView(text("准备本地模型",23,INK,true));space(body,12);
             body.addView(text("请选择本机上的模型文件。应用会校验文件内容并自动识别模型。",15,MUTED,false));
-            for(int i=0;i<ModelStore.FILES.length;i++)if(ModelStore.isModel(i)||i==ModelStore.PROJECTOR){
+            for(int i=0;i<ModelStore.FILES.length;i++)if(ModelStore.included(this,i)){
                 space(body,12);TextView file=text(ModelStore.FILES[i],13,INK,true);file.setTextIsSelectable(true);body.addView(file);
             }
             space(body,10);body.addView(text("用 Qwen3.5-4B 看图时，请一并导入图片识别组件。",13,MUTED,false));
@@ -507,6 +521,7 @@ public final class MainActivity extends Activity {
                 post(()->{
                     if(stopping||ex instanceof InterruptedException){
                         String stopped=reply.current.stopped(reply.budget,reply.maximum);
+                        if(ex instanceof Engine.FlashStop)stopped=ex.getMessage()+"\n"+stopped;
                         if(!reply.current.answer.trim().isEmpty()){
                             finishTurn(q,reply.current,stopped,source,query,reply.budget);return;
                         }
@@ -698,7 +713,7 @@ public final class MainActivity extends Activity {
             column.addView(experiment,params(F,W));
             section("选择模型");
             for(int i=0;i<ModelStore.COUNT;i++){
-                if(!ModelStore.isModel(i))continue;
+                if(!ModelStore.isModel(i)||!ModelStore.included(MainActivity.this,i))continue;
                 boolean ready=new ModelStore(MainActivity.this,i).ready();
                 String note=!ready?"  ·  待导入":i==ModelStore.QWEN4?"  ·  支持图片":"";
                 RadioButton item=radio(modelsGroup,100+i,ModelStore.label(i)+note,false);
@@ -784,14 +799,16 @@ public final class MainActivity extends Activity {
             try{
                 boolean supported=ChatStore.supportsCpu(active);
                 compatible.setVisibility(supported?View.VISIBLE:View.GONE);
-                if(!supported)compatible.setChecked(false);
+                if(!supported)compatible.setChecked(active==ModelStore.FLASH);
                 boolean fixed=Engine.fixedPlan(active);
                 boolean locked=fixed||compatible.isChecked();
                 if(locked){attention.check(FULL);dual.setChecked(false);}
                 for(int i=0;i<attention.getChildCount();i++)attention.getChildAt(i).setEnabled(!locked);
                 dual.setEnabled(!locked);
                 boolean quick=attention.getCheckedRadioButtonId()==QUICK;
-                String note=fixed?"此量化版本使用单设备完整注意力，启用 Hexagon 加速。":
+                String note=active==ModelStore.FLASH?"中央处理器单独计算，启用完整注意力。词组嵌入表缓存 4,096 行。"+
+                    (extended?"长窗口可能耗尽内存。加载失败时请调小窗口再试。":""):
+                    fixed?"此量化版本使用单设备完整注意力，启用 Hexagon 加速。":
                     locked?"兼容模式使用完整注意力，由中央处理器单独计算。":
                     quick?"短输入使用常规计算。速读会读入全部词元，但只关注部分历史，可能漏掉相隔较远的细节。":
                     "模型会使用完整注意力。";
@@ -904,9 +921,11 @@ public final class MainActivity extends Activity {
         if(busy)return;
         if(settingsDialog!=null)settingsDialog.dismiss();
         StringBuilder list=new StringBuilder("可以一次选择多个文件。应用会按文件内容识别模型。\n");
-        for(int i=0;i<ModelStore.FILES.length;i++)if(ModelStore.isModel(i)||i==ModelStore.PROJECTOR){
+        if(ModelStore.included(this,ModelStore.FLASH))
+            list.append("千问 4 原版有两个分片，可以分次选择。两个分片都通过校验后才能使用。\n");
+        for(int i=0;i<ModelStore.FILES.length;i++)if(ModelStore.included(this,i)){
             list.append("\n").append(ModelStore.FILES[i]);
-            if(new ModelStore(this,i).ready())list.append("  ·  已就绪");
+            if(new ModelStore(this,i).pieceReady())list.append(ModelStore.shard(i)?"  ·  此分片已校验":"  ·  已就绪");
         }
         new AlertDialog.Builder(this).setTitle("本机模型文件").setMessage(list.toString())
             .setNegativeButton("取消",null).setPositiveButton("选择文件",(d,i)->pick()).show();
@@ -1017,16 +1036,17 @@ public final class MainActivity extends Activity {
         jobs.execute(()->{
             ArrayList<String> errors=new ArrayList<>();
             int selected=-1;
+            boolean split=false;
             for(int i=0;i<files.size();i++){
                 if(destroyed)return;
                 String item="第 "+(i+1)+" 个文件";
                 try{
                     ModelStore found=ModelStore.install(this,files.get(i),n->progress(item,n));
-                    if(selected<0&&ModelStore.isModel(found.index))selected=found.index;
+                    if(ModelStore.shard(found.index))split=true;
+                    else if(selected<0&&ModelStore.isModel(found.index))selected=found.index;
                 }catch(Exception e){errors.add(item+"　"+errorText(e));}
             }
-            int preferred=selected;
-            post(()->endImport(preferred,errors));
+            completeImport(selected,split,true,errors);
         });
     }
     @Override public void onTrimMemory(int level){super.onTrimMemory(level);if(level>=TRIM_MEMORY_BACKGROUND&&!busy)engine.releaseIdle();}

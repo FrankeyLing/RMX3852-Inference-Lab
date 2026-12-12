@@ -106,9 +106,11 @@ void *dlsym(void *, const char*name){
 
 #include "policy_test.hpp"
 #include "token_counts_test.hpp"
+#include "expert_test.hpp"
 
 int main(){
     verify_policy();
+    verify_expert_advice();
     verify_token_counts();
     char here[2048]{};
     assert(_getcwd(here,sizeof(here))&&here[1]==':');

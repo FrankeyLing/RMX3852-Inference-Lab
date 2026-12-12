@@ -1,6 +1,9 @@
 package cn.local.codebook;
 
 import android.content.Context;
+import android.app.ActivityManager;
+import android.os.Build;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import org.json.JSONObject;
 import java.io.*;
@@ -32,12 +35,16 @@ public final class Engine {
         }
         String device(){return cpu?"CPU":"HTP0";}
         String description(){
-            return cpu?"兼容模式 · 中央处理器":layers>0?"Hexagon 加速 "+layers+" 层":"骁龙 Hexagon 加速";
+            return cpu&&host?"中央处理器 · 按行读取":cpu?"兼容模式 · 中央处理器":layers>0?"Hexagon 加速 "+layers+" 层":"骁龙 Hexagon 加速";
         }
     }
     static boolean fixedPlan(int model){return model==ModelStore.QWEN9_Q3||model==ModelStore.QWEN27||ModelStore.fourth(model);}
     static void checkMode(int model,Mode mode,boolean cpu){
         if(!ModelStore.isModel(model)||mode==null)throw new IllegalArgumentException("模型或计算方式无效。");
+        if(model==ModelStore.FLASH){
+            if(!cpu||mode!=Mode.FULL)throw new IllegalArgumentException("原版只支持中央处理器单设备完整注意力。");
+            return;
+        }
         if(fixedPlan(model)&&(mode!=Mode.FULL||cpu))
             throw new IllegalArgumentException("此版本仅支持单设备完整注意力和 Hexagon 加速。");
         if(cpu&&(!ModelStore.general(model)||mode!=Mode.FULL))
@@ -45,6 +52,7 @@ public final class Engine {
     }
     static Plan plan(int model,Mode mode,boolean cpu){
         checkMode(model,mode,cpu);
+        if(model==ModelStore.FLASH)return new Plan(256,128,4,0,true,true);
         if(cpu)return new Plan(128,64,4,0,false,true);
         switch(model){
             case ModelStore.QWEN4: return new Plan(512,256,5,0,false,false);
@@ -168,6 +176,10 @@ public final class Engine {
         if(mode.joint)env.put("CB_JOINT_MIN",Integer.toString(model==LFM3?Math.min(JOINT_MIN,ctx/2):OTHER_JOINT_MIN));
         if(decode)env.put("CB_SPARSE_DECODE_REFRESH",Integer.toString(SPARSE_DECODE_REFRESH));
         if(plan.host)env.put("CB_SAFE_HOST",ON);
+        if(model==ModelStore.FLASH){
+            if(projector!=null||!images.isEmpty())throw new IOException("原版只支持文字。");
+            return;
+        }
         if(plan.layers>0)env.put("CB_ACCEL_LAYERS",Integer.toString(plan.layers));
         env.put("GGML_HEXAGON_MM_SELECT","3");
         env.put("GGML_HEXAGON_FA_SELECT",model==0?"3":"4");
@@ -290,6 +302,7 @@ public final class Engine {
         }
     }
     private final File lib,cache;
+    private final Context app;
     private volatile Process process;
     private DataOutputStream input;
     private DataInputStream output;
@@ -302,6 +315,7 @@ public final class Engine {
     private final StringBuilder trace=new StringBuilder();
 
     Engine(Context c) {
+        this.app=c.getApplicationContext();
         this.lib=new File(c.getApplicationInfo().nativeLibraryDir);
         this.cache=c.getCacheDir();
     }
@@ -440,7 +454,7 @@ public final class Engine {
     static IOException failure(IOException ex,int model,Mode mode,boolean cpu,boolean debug,String tail,boolean exited){
         // The worker can exit as soon as it sends an E frame. Preserve its specific
         // rejection for extended settings, even if stderr also reported allocation failure.
-        if(debug&&ex instanceof NativeFailure)return ex;
+        if((debug||model==ModelStore.FLASH)&&ex instanceof NativeFailure)return ex;
         if(mode!=null&&mode.sparse&&tail.contains("sparse error"))
             return new IOException("长文速读未完成，请在设置中选择「完整注意力」后重试。",ex);
         if(mode!=null&&mode.joint&&tail.contains("joint error"))
@@ -469,13 +483,67 @@ public final class Engine {
                 !(bytes instanceof Long||bytes instanceof Integer)||!(params instanceof Long||params instanceof Integer))
             throw new IOException("量化格式或权重统计与模型清单不符。");
         long size=((Number)bytes).longValue(), n=((Number)params).longValue();
-        if(size<=0||size>ModelStore.SIZES[model]||n<=0||size>4.0*n||
-                (model==ModelStore.QWEN27 ? n!=26895998464L||size!=7195047936L :
+        long maxBytes=ModelStore.SIZES[model]+(model==ModelStore.FLASH?ModelStore.SIZES[ModelStore.TABLE]:0);
+        if(size<=0||size>maxBytes||n<=0||size>4.0*n||
+                (model==ModelStore.FLASH ? n!=56376690560L||size!=21261327872L :
+                 model==ModelStore.QWEN27 ? n!=26895998464L||size!=7195047936L :
                  model==ModelStore.V3 ? n!=8999892096L||size!=4543681024L :
                  model==ModelStore.PREVIEW ? n!=8999835008L||size!=4543648912L :
                  model==ModelStore.QWEN9_Q3 ? n!=8953803264L||size!=4662675456L : n>size*2))
             throw new IOException("权重统计超出范围。");
         return String.format(Locale.CHINA,"%s  ·  权重平均 %.4f 位/参数",expected,8.0*size/n);
+    }
+    static String program(int model){return model==ModelStore.FLASH?"libsession-flash.so":"libsession.so";}
+    static final class FlashStop extends InterruptedException {
+        FlashStop(String reason){super(reason);}
+    }
+    static IOException flashFailure(IOException reason,int window,int maximum){
+        String detail=reason instanceof NativeFailure?reason.getMessage():new NativeFailure(reason.getMessage()).getMessage();
+        return new IOException(String.format(Locale.CHINA,
+                "千问 4 原版未完成本轮推理（窗口 %,d，正文上限 %,d）。\n%s",window,maximum,detail),reason);
+    }
+    static String flashStopReason(int thermal,boolean lowMemory){
+        if(thermal<0||thermal>6)return "无法确认系统温控状态。";
+        if(thermal>=PowerManager.THERMAL_STATUS_SEVERE)return "系统报告严重限频，请等手机降温后再试。";
+        return lowMemory?"系统报告内存不足，请释放内存后再试。":null;
+    }
+    private static final class FlashHealth {
+        final ActivityManager manager;
+        final ActivityManager.MemoryInfo memory=new ActivityManager.MemoryInfo();
+        final PowerManager power;
+        long next;
+        FlashHealth(Context context) throws FlashStop{
+            manager=context.getSystemService(ActivityManager.class);
+            power=context.getSystemService(PowerManager.class);
+            if(manager==null||power==null||Build.VERSION.SDK_INT<29)
+                throw new FlashStop("无法确认系统温控和内存状态。");
+        }
+        void check() throws FlashStop{
+            long now=SystemClock.elapsedRealtime();
+            if(now<next)return;
+            next=now+1000;
+            try{
+                manager.getMemoryInfo(memory);
+                String reason=flashStopReason(power.getCurrentThermalStatus(),memory.lowMemory);
+                if(reason!=null)throw new FlashStop(reason);
+            }catch(RuntimeException e){throw new FlashStop("无法读取系统温控或内存状态。");}
+        }
+    }
+    static void checkFlash(Session cfg,int enabled,int rows,int stride,int skipped,int debug,int actualWindow) throws IOException{
+        if(cfg.model!=ModelStore.FLASH||!cfg.plan.cpu||cfg.mode!=Mode.FULL||cfg.budget!=0||
+                debug!=(cfg.debug?1:0)||actualWindow!=cfg.ctx)
+            throw new NativeFailure("原版返回的窗口或调试档位不一致，已停止加载。");
+        if(enabled!=1||rows!=4096||stride!=72||skipped!=30)
+            throw new NativeFailure("词组表映射或行缓存校验失败。");
+    }
+    static String rowSummary(Session cfg,int hits,int misses,int processed,int decoded,int generated,int prompt,int reused) throws IOException{
+        // A natural stop follows a decoded answer. The final capped token is emitted without another prediction.
+        if(cfg.model!=ModelStore.FLASH||hits<0||misses<0||processed<0||decoded<0||generated<1||generated>cfg.maximum||
+                prompt<1||prompt>cfg.ctx-cfg.total||reused<0||reused>prompt||decoded!=prompt-reused||
+                processed!=(long)decoded+generated-(generated==cfg.maximum?1:0)||
+                processed>cfg.ctx||(long)hits+misses!=16L*processed)
+            throw new NativeFailure("词组表读取统计不完整。");
+        return "\n词组表缓存 4,096 行  ·  命中 "+hits+" 行，未命中 "+misses+" 行";
     }
     private void start(File file,Session cfg,File projector,List<File> images,Listener l,int version) throws Exception {
         Plan plan=cfg.plan;
@@ -483,14 +551,17 @@ public final class Engine {
         int model=cfg.model,ctx=cfg.ctx;
         String device=plan.device(),kv="q8_0";
         int batch=plan.batch,ubatch=plan.ubatch;
-        String key=cfg.key(file);
+        ModelStore shards=model==ModelStore.FLASH?new ModelStore(app,model):null;
+        ModelStore.Pair pair=shards==null?null:shards.verifiedPair();
+        if(pair!=null&&!pair.first.equals(file))throw new IOException("模型分片已变化，请重新校验。");
+        String key=cfg.key(file)+(pair==null?"":"#"+pair.key);
         if(images.isEmpty()&&projector==null&&loaded()&&identity.equals(key))return;
         synchronized(lock){
             if(version!=revision || cancelled)throw new InterruptedException();
             terminate();
         }
         l.onProgress(!images.isEmpty()?"正在载入本地模型和图片识别组件…":"正在载入本地模型  ·  "+mode.title+"…");
-        File exe=new File(lib,"libsession.so");
+        File exe=new File(lib,program(model));
         if(!exe.canExecute())throw new IOException("本地推理程序不可用，请检查应用安装。");
         ProcessBuilder builder=new ProcessBuilder(exe.getAbsolutePath(),file.getAbsolutePath(),device,
             Integer.toString(ctx),Integer.toString(batch),Integer.toString(ubatch),Integer.toString(plan.threads),kv);
@@ -498,6 +569,7 @@ public final class Engine {
         Map<String,String> env=builder.environment();
         env.put("LD_LIBRARY_PATH",lib.getAbsolutePath()+":/vendor/lib64");
         parameters(env,cfg,projector,images);
+        if(pair!=null)env.put("CB_SPLIT_TABLE",pair.second.getAbsolutePath());
         env.put("ADSP_LIBRARY_PATH",lib.getAbsolutePath());
         env.put("GGML_HEXAGON_LIBHTP_DIR",lib.getAbsolutePath());
         env.put("GGML_OPENCL_KERNEL_CACHE_DIR",cache.getAbsolutePath());
@@ -518,6 +590,11 @@ public final class Engine {
         if(k=='E')throw new NativeFailure(s);
         JSONObject report=new JSONObject(s);
         cfg.checkReady(integer(report,"model"),report.opt("mode"),integer(report,"thinking_budget"),report.opt("effort"));
+        if(pair!=null){
+            checkFlash(cfg,integer(report,"mapped"),integer(report,"row_capacity"),integer(report,"row_bytes"),
+                    integer(report,"skipped"),integer(report,"debug_limits"),integer(report,"ctx"));
+            if(!pair.key.equals(shards.verifiedPair().key))throw new NativeFailure("加载时分片发生变化，请重新校验。");
+        }
         if(k!='R'||report.getInt("ctx")!=ctx||!device.equals(report.getString("device"))||
                 !kv.equals(report.getString("cache"))||report.getInt("batch")!=batch||report.getInt("ubatch")!=ubatch)
             throw new IOException("计算设备、窗口或分批大小与设置不一致。");
@@ -549,7 +626,10 @@ public final class Engine {
                 throw new IOException("模型文件不完整，请重新校验。");
             if(images==null||turns==null||l==null)throw new IOException("请求数据不完整。");
             byte[] b=prompt(cfg,turns,q,!images.isEmpty());
+            FlashHealth health=model==ModelStore.FLASH?new FlashHealth(app):null;
+            if(health!=null)health.check();
             start(file,cfg,projector,images,l,version);
+            if(health!=null)health.check();
             l.onProgress(images.isEmpty()?"正在读取输入…":"正在读取 "+images.size()+" 张图片…");
             cfg.writeRequest(input,b);
             Generation stream=new Generation(cfg);
@@ -593,6 +673,8 @@ public final class Engine {
                     stats+=String.format(Locale.CHINA,"\n输入 %,d  ·  复用 %,d  ·  输出 %,d",count,reused,generated);
                     stats+="\n"+ModelStore.TITLES[model]+"  ·  "+plan.description();
                     stats+="\n"+weights+cfg.attentionSummary(sparse,joint,jointSteps);
+                    if(model==ModelStore.FLASH)stats+=rowSummary(cfg,integer(d,"row_hits"),integer(d,"row_misses"),
+                            integer(d,"row_tokens"),integer(d,"decoded"),generated,integer(d,"prompt"),integer(d,"reused"));
                     if(cfg.budget>0){
                         String strength=model!=ModelStore.HORIZON?"":"high".equals(effort)?"高":"medium".equals(effort)?"中":"低";
                         stats+="\n思考"+strength+"（含标记） "+thought+" / "+cfg.budget+" 个词元"+
@@ -614,6 +696,7 @@ public final class Engine {
                         " vision_eval_ms="+d.optDouble("vision_eval_ms",0));
                     reuse=images.isEmpty();return result;
                 }else throw new IOException("本机推理进程返回了未知消息。");
+                if(health!=null)health.check();
             }
         }catch(Exception ex){
             if(cancelled||revision!=version)throw new InterruptedException("已停止生成。");
@@ -621,8 +704,12 @@ public final class Engine {
                 String tail;
                 synchronized(trace){tail=trace.toString();}
                 Process worker=process;
-                throw failure((IOException)ex,model,mode,cpu,debug,tail,worker!=null&&!worker.isAlive());
+                IOException reason=failure((IOException)ex,model,mode,cpu,debug,tail,worker!=null&&!worker.isAlive());
+                if(model==ModelStore.FLASH)throw flashFailure(reason,ctx,max);
+                throw reason;
             }
+            if(model==ModelStore.FLASH&&ex instanceof org.json.JSONException)
+                throw flashFailure(new NativeFailure("原版返回的数据不完整，请核对应用版本。"),ctx,max);
             throw ex;
         }finally{
             synchronized(lock){if(!reuse)terminate();running=false;}

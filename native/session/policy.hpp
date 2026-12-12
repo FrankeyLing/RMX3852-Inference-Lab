@@ -21,8 +21,12 @@ constexpr Model models[] = {
     {"Qwen3.5-9B-Q3_K_M.gguf",4673643744,256,14},
     {"Qwen3.8-27B-UD-IQ2_XXS.gguf",7206043648,256,1},
     {"Qwen4-9B-A3B-v3-Q3_K_M.gguf",4554687616,256,19},
-    {"Qwen4-9B-Preview-Q3_K_M.gguf",4554653120,256,19}
+    {"Qwen4-9B-Preview-Q3_K_M.gguf",4554653120,256,19},
+    {"Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",9752076384,256,0}
 };
+constexpr int flash_id=11;
+constexpr const char *table_name="Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf";
+constexpr int64_t table_file_bytes=11520258240LL;
 inline string basename_of(const string &path) {
     return path.substr(path.find_last_of('/') + 1);
 }
@@ -31,6 +35,7 @@ struct Config {
     string mode, effort;
     uint32_t budget;
     bool images, debug_limits;
+    string table;
     string tag() const {
         if (model != 6) return "think";
         if (effort == "medium") return "ifm|think_fast";
@@ -56,7 +61,7 @@ struct Config {
 #endif
         if (images) return true; // Vision generates its own role delimiters.
         string suffix;
-        if (model == 9 || model == 10) {
+        if (model == 9 || model == 10 || model == flash_id) {
             if (budget || prompt.rfind("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n",0) != 0)
                 return false;
             suffix = "<|im_end|>\n<|im_start|>assistant\n<think></think>";
@@ -117,11 +122,18 @@ inline Config parse(const char *const *args, Options options) {
     const bool joint = mode=="QUICK_JOINT" || mode=="FULL_JOINT";
     if (!quick && !joint && mode!="FULL") throw Invalid{"计算模式无效。"};
     const bool cpu = string(args[2])=="CPU";
+    string table;
 #ifdef CB_COMPARE
     if (debug_limits) throw Invalid{"对照程序不允许扩展档位。"};
     if ((i!=9 && i!=10) || mode!="FULL") throw Invalid{"对照程序只接受两份剪枝模型。"};
 #else
-    if (i>=7 && (cpu || mode!="FULL")) throw Invalid{"这份千问权重仅支持单设备完整注意力。"};
+    if (i==flash_id) {
+        if (!cpu || mode!="FULL") throw Invalid{"原版只支持中央处理器单设备完整注意力。"};
+        require("CB_SAFE_HOST","1");
+        table=take("CB_SPLIT_TABLE");
+        if (table.front()!='/' || basename_of(table)!=table_name || table==args[1])
+            throw Invalid{"缺少原版词组嵌入表。"};
+    } else if (i>=7 && (cpu || mode!="FULL")) throw Invalid{"这份千问权重仅支持单设备完整注意力。"};
 #endif
     if ((cpu && (i<3 || mode!="FULL")) || (!cpu && string(args[2])!="HTP0"))
         throw Invalid{"设备不支持所选的计算模式。"};
@@ -137,7 +149,7 @@ inline Config parse(const char *const *args, Options options) {
     if (string(args[4])!="256" || string(args[5])!="128" || string(args[6])!="5" || string(args[7])!="q8_0")
         throw Invalid{"对照程序配置不一致。"};
 #else
-    const int batch = cpu ? 128 : m.batch;
+    const int batch = cpu && i!=flash_id ? 128 : m.batch;
     if (to_string(batch)!=args[4] || to_string(i==1 && quick ? batch : batch/2)!=args[5] ||
         string(args[6])!=(cpu ? "4" : "5") || string(args[7])!="q8_0")
         throw Invalid{"计算批次、线程数或缓存格式无效。"};
@@ -178,6 +190,6 @@ inline Config parse(const char *const *args, Options options) {
         throw Invalid{"思考档位或长度与模型不匹配。"};
     require("CB_NO_THINK",budget?"0":"1");
     if (!options.empty()) throw Invalid{"存在冲突或未知的模型选项。"};
-    return {i,ctx,mode,effort,budget,images,debug_limits};
+    return {i,ctx,mode,effort,budget,images,debug_limits,table};
 }
 } // namespace cb_policy

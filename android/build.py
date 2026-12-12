@@ -50,9 +50,11 @@ def require_files(*paths: Path) -> None:
         raise FileNotFoundError("Missing build inputs\n" + "\n".join(missing))
 
 
-def check_native() -> None:
-    require_files(*LIBS)
-    for path in LIBS:
+def check_native(libs=None) -> None:
+    if libs is None:
+        libs = LIBS
+    require_files(*libs)
+    for path in libs:
         with path.open("rb") as handle:
             header = handle.read(20)
         # The accelerator firmware runs on Hexagon, not on the Android host.
@@ -130,7 +132,9 @@ def debug_key(java: Path) -> tuple[Path, dict[str, str]]:
     return key, env
 
 
-def package(java: Path, tools: Path, platform: Path, classes: Path, base: Path, tmp: Path) -> None:
+def package(java: Path, tools: Path, platform: Path, classes: Path, base: Path, tmp: Path, libs=None) -> None:
+    if libs is None:
+        libs = LIBS
     archive = tmp / "app.jar"
     run(java / "jar.exe", "cf", archive, "-C", classes, ".")
     run(java / "java.exe", "-cp", tools / "lib" / "d8.jar", "com.android.tools.r8.D8",
@@ -139,7 +143,7 @@ def package(java: Path, tools: Path, platform: Path, classes: Path, base: Path, 
     with ZipFile(base, "a", compression=ZIP_DEFLATED, compresslevel=2) as apk:
         for dex in sorted(tmp.glob("classes*.dex")):
             apk.write(dex, dex.name)
-        for lib in LIBS:
+        for lib in libs:
             apk.write(lib, "lib/arm64-v8a/" + lib.name)
     aligned = tmp / "aligned.apk"
     signed = tmp / "codebook.apk"
@@ -158,9 +162,11 @@ def package(java: Path, tools: Path, platform: Path, classes: Path, base: Path, 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--flash", action="store_true", help="Include the independently linked two-shard runtime.")
     parser.add_argument("--test", action="store_true",
                         help="Compile and run the Java tests without native libraries or signing.")
     args = parser.parse_args()
+    libs = LIBS + ((NATIVE / "libsession-flash.so", NATIVE / "libllama-flash.so") if args.flash else ())
     java = configured_path("JAVA_HOME") / "bin"
     tools = configured_path("ANDROID_BUILD_TOOLS")
     platform = configured_path("ANDROID_JAR")
@@ -168,7 +174,7 @@ def main() -> None:
     if not args.test:
         require_files(java / "jar.exe", java / "keytool.exe", tools / "lib" / "d8.jar",
                       tools / "lib" / "apksigner.jar", tools / "zipalign.exe")
-        check_native()
+        check_native(libs)
     OUT.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="compile-", dir=OUT) as directory:
         tmp = Path(directory)
@@ -176,7 +182,7 @@ def main() -> None:
         if args.test:
             test_java(java, platform, classes, tmp)
         else:
-            package(java, tools, platform, classes, base, tmp)
+            package(java, tools, platform, classes, base, tmp, libs)
 
 
 if __name__ == "__main__":

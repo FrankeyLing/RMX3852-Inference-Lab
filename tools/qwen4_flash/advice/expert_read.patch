@@ -1,0 +1,46 @@
+--- a/probe.cpp
++++ b/probe.cpp
+@@ -88,2 +88,3 @@
+ }
++#include "random_maps.hpp"
+ #include "stream.hpp"
+@@ -95,2 +96,3 @@
+     if (argc==9) req.parse(argv);
++    check(req.stream && req.cpu && req.layers==0,"Random read test requires a CPU-only stream");
+ #ifndef FIXED_RUNTIME
+@@ -166,3 +168,3 @@
+     }
+-    if (req.stream) infer(model.get(),req,paths[0],paths[1],limit,rss,start,before);
++    if (req.stream) infer(model.get(),req,paths[0],paths[1],limit,rss,start,before,guard);
+     model.reset();
+--- a/stream.hpp
++++ b/stream.hpp
+@@ -90,3 +90,3 @@
+ static void infer(llama_model *model, const Request &req, const char *first, const char *second,
+-                  uint64_t limit, uint64_t rss, uint64_t start, uint64_t io0) {
++                  uint64_t limit, uint64_t rss, uint64_t start, uint64_t io0, const ShardGuard &guard) {
+     auto state = std::make_unique<Frames>();
+@@ -159,2 +159,3 @@
+     };
++    first_shard::Advice random_access(guard,first,model,true);
+     auto ready=stamp();
+@@ -169,2 +170,7 @@
+     while (s.next(vocab)) {
++#ifdef EXPERT_AFTER_PREFILL
++        if (s.turn>1) random_access.verify();
++#else
++        random_access.verify();
++#endif
+         auto t0 = stamp();
+@@ -181,2 +187,11 @@
+         }
++#ifdef EXPERT_AFTER_PREFILL
++        if (s.turn==1) {
++            const auto switch_start=stamp();
++            random_access.apply();
++            const auto switch_end=stamp();
++            std::fprintf(stderr,"PASS expert_switch=after_first_prefill turn=1 pos=%u us=%llu duration_us=%llu\n",
++                         s.pos,switch_end,switch_end-switch_start);
++        }
++#endif
+         unsigned generated=0;

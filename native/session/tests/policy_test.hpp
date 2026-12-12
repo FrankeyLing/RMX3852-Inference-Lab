@@ -41,6 +41,11 @@ static void verify_policy_limits(const std::string &flag) {
                 base["CB_ACCEL_LAYERS"]=to_string(m.layers);
                 base["CB_SAFE_HOST"]="1";
             }
+            if(i==flash_id){
+                args[2]="CPU";args[6]="4";
+                base["CB_SAFE_HOST"]="1";
+                base["CB_SPLIT_TABLE"]=string("/files/")+table_name;
+            }
             const int max_ctx=debug || i<3 ? 65536 : i<8 ? 16384 : 4096;
             if ((i>=7 && mode!="FULL") || ctx>max_ctx) {
                 try { parse(args,base); assert(false); } catch(const Invalid &) { ++rejected; }
@@ -49,7 +54,7 @@ static void verify_policy_limits(const std::string &flag) {
             const auto direct=parse(args,base);
             assert(direct.mode==mode && direct.model==i && !direct.budget);
             string off;
-            if (i==9 || i==10) {
+            if (i==9 || i==10 || i==flash_id) {
                 const string prefix="<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n";
                 const string question="<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think></think>";
                 off=prefix+question;
@@ -116,6 +121,23 @@ static void verify_policy_limits(const std::string &flag) {
                 }
                 assert(!config.accepts(prompt,0) && !config.accepts(prompt,4097));
                 assert(!config.accepts(prompt+"x",2560) && !direct.accepts(prompt,512));
+            }
+            if (i==flash_id) {
+                assert(direct.table==base.at("CB_SPLIT_TABLE") && direct.ctx==ctx);
+                assert(direct.accepts(off,32768)==(debug && ctx==65536));
+                if (debug && ctx>4096) {
+                    auto locked=base;
+                    locked.erase("CB_DEBUG_LIMITS");invalid(locked);
+                }
+                args[2]="HTP0";invalid(base);
+                args[2]="CPU";args[4]="128";invalid(base);
+                args[4]="256";args[5]="64";invalid(base);
+                args[5]="128";args[6]="5";invalid(base);
+                args[6]="4";
+                auto changed=base;
+                changed["CB_SPLIT_TABLE"]=table_name;invalid(changed);
+                changed["CB_SPLIT_TABLE"]=string("/other/")+m.file;invalid(changed);
+                continue;
             }
             args[2]="CPU"; invalid(base);
             if (i>=3 && mode=="FULL") {

@@ -126,7 +126,7 @@ public final class ChatStoreTest {
             int expected = id == ModelStore.HORIZON || id >= 8 ? 4096 : id < 3 ? 65536 : 16384;
             require(option.window == expected && option.limit == 1024, "Default window");
             require(option.mode == (id == 1 ? Engine.Mode.QUICK : Engine.Mode.FULL), "Default mode");
-            require(!option.cpu && !option.thinking && option.budget == 2048, "Default switches");
+            require(option.cpu==(id==ModelStore.FLASH) && !option.thinking && option.budget == 2048, "Default switches");
             String expectedEffort = model == ModelStore.HORIZON ? "high" : "on";
             require(option.effort.equals(expectedEffort) && option.nativeEffort().equals("off"), "Default effort");
             for (Engine.Mode mode : Engine.Mode.values()) {
@@ -136,14 +136,17 @@ public final class ChatStoreTest {
                     reject(() -> new ChatStore.Options(model, 4096, 512, mode, true, false, 2048, "on"));
                     continue;
                 }
-                ChatStore.Options chosen = new ChatStore.Options(id, 4096, 512, mode, false,
+                ChatStore.Options chosen = new ChatStore.Options(id, 4096, 512, mode, id==ModelStore.FLASH,
                         Engine.supportsThinking(id), 2048, expectedEffort);
                 chats.saveOptions(chosen, new ChatStore.Options[0]);
                 ChatStore.Options restored = chats.options(id);
                 require(restored.nativeEffort().equals(Engine.supportsThinking(id) ? expectedEffort : "off"),
                         "Thought control mode");
                 require(restored.mode == mode && restored.thinking == Engine.supportsThinking(id), "Mode round trip");
-                if (mode != Engine.Mode.FULL || !ChatStore.supportsCpu(id))
+                if (id==ModelStore.FLASH) {
+                    require(restored.cpu && !restored.thinking,"Flash CPU setting");
+                    reject(() -> new ChatStore.Options(model,4096,512,mode,false,false,2048,expectedEffort));
+                } else if (mode != Engine.Mode.FULL || !ChatStore.supportsCpu(id))
                     reject(() -> new ChatStore.Options(model, 4096, 512, mode, true, false, 2048, expectedEffort));
             }
             if (ChatStore.supportsCpu(id))
@@ -240,14 +243,15 @@ public final class ChatStoreTest {
             ChatStore.Options original = store.options(id);
             sameOptions(original, store.options(id, true), true);
             boolean supports = Engine.supportsThinking(id);
+            boolean flash = id == ModelStore.FLASH;
             String effort = id == ModelStore.HORIZON ? "low" : "on";
             ChatStore.Options normal = new ChatStore.Options(id,4096,512,Engine.Mode.FULL,
-                    ChatStore.supportsCpu(id),supports,2048,effort);
+                    flash || ChatStore.supportsCpu(id),supports,2048,effort);
             store.saveOptions(normal, empty);
             Map<String,Object> before = new HashMap<>(db.values);
             sameOptions(normal, store.options(id,true), true);
             require(before.equals(db.values), "Entering debug cannot write any settings");
-            ChatStore.Options extended = new ChatStore.Options(id,65536,16384,Engine.Mode.FULL,false,supports,
+            ChatStore.Options extended = new ChatStore.Options(id,65536,16384,Engine.Mode.FULL,flash,supports,
                     32768,effort,true);
             store.saveOptions(extended, empty);
             require(db.values.entrySet().containsAll(before.entrySet()), "No normal settings overwritten");
@@ -260,10 +264,10 @@ public final class ChatStoreTest {
             reject(() -> store.saveOptions(extended,new ChatStore.Options[]{normal}));
             reject(() -> store.saveOptions(normal,new ChatStore.Options[]{extended}));
             require(before.equals(db.values), "Reject mixed saves atomically");
-            reject(() -> new ChatStore.Options(id,65536,32768,Engine.Mode.FULL,false,true,32768,effort,true));
-            reject(() -> new ChatStore.Options(id,65536,16384,Engine.Mode.FULL,false,true,32768,effort,false));
-            if (!supports) reject(() -> new ChatStore.Options(id,65536,512,Engine.Mode.FULL,false,true,2048,effort,true));
-            ChatStore.Options off = new ChatStore.Options(id,65536,32768,Engine.Mode.FULL,false,false,32768,effort,true);
+            reject(() -> new ChatStore.Options(id,65536,32768,Engine.Mode.FULL,flash,true,32768,effort,true));
+            reject(() -> new ChatStore.Options(id,65536,16384,Engine.Mode.FULL,flash,true,32768,effort,false));
+            if (!supports) reject(() -> new ChatStore.Options(id,65536,512,Engine.Mode.FULL,flash,true,2048,effort,true));
+            ChatStore.Options off = new ChatStore.Options(id,65536,32768,Engine.Mode.FULL,flash,false,32768,effort,true);
             store.saveOptions(off,empty);
             sameOptions(off, open(db).options(id,true), true);
             require("off".equals(off.nativeEffort()), "Inactive budget uses no space");

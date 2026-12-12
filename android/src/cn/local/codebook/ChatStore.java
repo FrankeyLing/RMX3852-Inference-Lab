@@ -145,7 +145,7 @@ final class ChatStore {
             window = model == ModelStore.HORIZON ? 4096 : windows[windows.length-1];
         }
         if (!validLimit(limit, debug) || limit >= window) limit = 1024;
-        boolean compatible = cpu && supportsCpu(model);
+        boolean compatible = model == ModelStore.FLASH || cpu && supportsCpu(model);
         return new Options(model, window, limit, compatible || Engine.fixedPlan(model) ? Engine.Mode.FULL : mode, compatible, false,
                 DEFAULT_BUDGET, model == ModelStore.HORIZON ? "high" : "on", debug);
     }
