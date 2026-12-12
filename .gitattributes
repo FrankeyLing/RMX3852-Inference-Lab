@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+native/attention/ggml/** linguist-vendored
+native/attention/CL/** linguist-vendored
+native/session/include/** linguist-vendored
