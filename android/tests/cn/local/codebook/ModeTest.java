@@ -78,8 +78,8 @@ public final class ModeTest {
                 }
                 check(expected.equals(env), "Unexpected environment " + model + " " + ctx + " " + mode + " " + env);
                 spec.checkReady(model, mode.name(), 0, "off");
-                spec.checkCounters(8, 0, 0, 8, 0, 0);
-                spec.checkCounters(8, 0, 0, 8, quick ? 1 : 0, joint ? 1 : 0);
+                spec.checkCounters(8, 0, 0, 8, 0, 0, 0);
+                spec.checkCounters(8, 0, 0, 8, quick ? 1 : 0, joint ? 1 : 0, joint ? 7 : 0);
                 total++;
             }
             final int id = model;
@@ -115,12 +115,12 @@ public final class ModeTest {
         reject(() -> spec.checkReady(3, "QUICK", 2048, "on"));
         reject(() -> spec.checkReady(3, "FULL", 4096, "on"));
         reject(() -> spec.checkReady(3, "FULL", 2048, "off"));
-        reject(() -> spec.checkCounters(20, 10, 0, 11, 0, 0));
-        reject(() -> spec.checkCounters(20, 10, 2, 10, 0, 0));
-        reject(() -> spec.checkCounters(20, 10, 0, 10, 1, 0));
-        reject(() -> spec.checkCounters(20, 10, 0, 10, 0, 1));
-        reject(() -> spec.checkCounters(2050, 2049, 1, 1, 0, 0));
-        reject(() -> spec.checkCounters(1026, 1, 0, 1025, 0, 0));
+        reject(() -> spec.checkCounters(20, 10, 0, 11, 0, 0, 0));
+        reject(() -> spec.checkCounters(20, 10, 2, 10, 0, 0, 0));
+        reject(() -> spec.checkCounters(20, 10, 0, 10, 1, 0, 0));
+        reject(() -> spec.checkCounters(20, 10, 0, 10, 0, 1, 1));
+        reject(() -> spec.checkCounters(2050, 2049, 1, 1, 0, 0, 0));
+        reject(() -> spec.checkCounters(1026, 1, 0, 1025, 0, 0, 0));
         reject(() -> Engine.prompt(spec, Collections.emptyList(), "a\0b", false));
         reject(() -> Engine.prompt(spec, Collections.singletonList(new String[]{"u","a","private"}), "q", false));
         reject(() -> Engine.prompt(session(4, 8192, full, 0, "off"), Collections.emptyList(), "q", true));
@@ -149,33 +149,15 @@ public final class ModeTest {
                         ByteBuffer frame = ByteBuffer.wrap(bytes.toByteArray());
                         check(frame.getInt() == 2 && frame.getInt() == total && frame.get() == 7 &&
                                 frame.get() == 8 && !frame.hasRemaining(), "Wire length, total output and payload");
-                        spec.checkCounters(total, budget, budget > 0 ? 1 : 0, limit, 0, 0);
-                        spec.checkCounters(limit, 0, 0, limit, 0, 0);
-                        reject(() -> spec.checkCounters(total + 1, budget, 0, limit + 1, 0, 0));
-                        reject(() -> spec.checkCounters(total, budget + 1, 0, limit - 1, 0, 0));
-                        reject(() -> spec.checkCounters(limit + 1, 0, 0, limit + 1, 0, 0));
+                        spec.checkCounters(total, budget, budget > 0 ? 1 : 0, limit, 0, 0, 0);
+                        spec.checkCounters(limit, 0, 0, limit, 0, 0, 0);
+                        reject(() -> spec.checkCounters(total + 1, budget, 0, limit + 1, 0, 0, 0));
+                        reject(() -> spec.checkCounters(total, budget + 1, 0, limit - 1, 0, 0, 0));
+                        reject(() -> spec.checkCounters(limit + 1, 0, 0, limit + 1, 0, 0, 0));
                     }
         }
         check(checked == 1728, "Output matrix incomplete");
         System.out.println("Passed " + checked + " output budget combinations.");
-    }
-
-    private static void thoughtUpdates() {
-        List<Integer> emitted = new ArrayList<>();
-        Engine.ThoughtStream stream = new Engine.ThoughtStream(new Engine.Listener() {
-            public void onProgress(String ignored) { throw new AssertionError(); }
-            public void onText(String ignored) { throw new AssertionError(); }
-            public void onThinking(String text) { emitted.add(text.length()); }
-        });
-        stream.flush();
-        check(emitted.isEmpty(), "No spurious thought");
-        for (int i = 0; i < 8192; i++) stream.append("a", i);
-        check(emitted.size() == 82 && emitted.get(0) == 1 && emitted.get(81) == 8101,
-                "Immediate first update, followed by 100 ms intervals");
-        stream.flush();
-        stream.flush();
-        check(emitted.size() == 83 && emitted.get(82) == 8192 && stream.result().length() == 8192,
-                "Final update delivers unreported suffix exactly once");
     }
 
     private static void catalog() throws IOException {
@@ -236,7 +218,7 @@ public final class ModeTest {
                     latest = "<|ifm|begin_of_text|>" + horizon + "<ifm|" + tag + ">\n";
                 }
                 check(text(spec, Collections.emptyList(), "q").equals(latest), "Thinking template " + m);
-                spec.checkCounters(budget + 12, budget, 1, 12, 0, 0);
+                spec.checkCounters(budget + 12, budget, 1, 12, 0, 0, 0);
             }
         }
         Engine.Session gem = session(5, 8192, Engine.Mode.QUICK, 0, "off");
@@ -316,7 +298,6 @@ public final class ModeTest {
         matrix();
         invalid();
         outputLimits();
-        thoughtUpdates();
         catalog();
         prompts();
         images();

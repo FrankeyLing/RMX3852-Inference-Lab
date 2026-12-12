@@ -169,7 +169,7 @@ public:
         return bytes;
     }
     bool ready() const { return ready_; }
-    bool init(int capacity,int dim,int heads,int kv,int tile,int mode) {
+    bool init(int capacity,int dim,int heads,int kv,int tile,int mode,bool adreno=false) {
         if(lib_||ready_)return fail("init already called");
         if(capacity<1||capacity>65536||tile!=32||mode<0||mode>2||
            (dim!=128&&dim!=256&&dim!=512)||heads<8||heads>32||heads%8||
@@ -200,10 +200,22 @@ public:
         const char* source=
 #include "stream_kernel.inc"
         ;
+        if(adreno) {
+#ifdef CB_QWEN9_ADRENO
+            if(dim!=256||heads!=16||kv!=4||std::strcmp(device_,"QUALCOMM Adreno(TM) 735"))
+                return fail("unexpected device or dimensions for Adreno 735");
+            source=
+#include "qwen9_adreno.inc"
+            ;
+#else
+            return fail("subgroup variant not compiled");
+#endif
+        }
         prog_=api.clCreateProgramWithSource(ctx_,1,&source,nullptr,&rc);
         CB_STREAM_OK(rc);
         char opts[160];
-        std::snprintf(opts,sizeof(opts),"-cl-std=CL1.2 -cl-mad-enable -DTILE=%d -DDIM=%d -DACTIVE=%d -DGQA=%d",tile_,dim_,groups_,group);
+        std::snprintf(opts,sizeof(opts),"-cl-std=%s -cl-mad-enable -DTILE=%d -DDIM=%d -DACTIVE=%d -DGQA=%d",
+                      adreno?"CL2.0":"CL1.2",tile_,dim_,groups_,group);
         rc=api.clBuildProgram(prog_,1,&device,opts,nullptr,nullptr);
         if(rc!=CL_SUCCESS) {
             char log[16384]{};
@@ -221,6 +233,21 @@ public:
             CB_STREAM_OK(api.clGetKernelWorkGroupInfo(kernel,device,CL_KERNEL_WORK_GROUP_SIZE,sizeof(cap),&cap,nullptr));
             CB_STREAM_OK(api.clGetKernelWorkGroupInfo(kernel,device,CL_KERNEL_LOCAL_MEM_SIZE,sizeof(bytes),&bytes,nullptr));
             if(cap<(stage?128u:64u) || bytes>local_mem) return fail("workgroup does not fit",stage);
+#ifdef CB_QWEN9_ADRENO
+            if(adreno) {
+                // The portable path only needs OpenCL 1.2. Resolve the 2.1 query
+                // separately and check each kernel's actual subgroup geometry.
+                using Query=cl_int(*)(cl_kernel,cl_device_id,cl_uint,size_t,const void*,size_t,void*,size_t*);
+                auto info=reinterpret_cast<Query>(dlsym(lib_,"clGetKernelSubGroupInfo"));
+                if(!info)return fail("subgroup query unavailable");
+                const size_t group_size=stage?128:64;
+                size_t width=0,count=0;
+                // CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE and CL_KERNEL_SUB_GROUP_COUNT_FOR_NDRANGE
+                CB_STREAM_OK(info(kernel,device,0x2033,sizeof(group_size),&group_size,sizeof(width),&width,nullptr));
+                CB_STREAM_OK(info(kernel,device,0x2034,sizeof(group_size),&group_size,sizeof(count),&count,nullptr));
+                if(width!=group_size||count!=1)return fail("unexpected subgroup for Adreno 735",stage);
+            }
+#endif
         }
         const size_t scratch=size_t((capacity_+tile_-1)/tile_)*groups_*(dim_+2)*16;
         if(!alloc(query_,CL_MEM_READ_ONLY,width*sizeof(float)) || !alloc(partial_,CL_MEM_READ_WRITE,scratch) ||

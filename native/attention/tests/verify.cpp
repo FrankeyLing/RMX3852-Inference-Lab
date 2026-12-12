@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <memory>
 #include <numeric>
+#include <thread>
+#include "../usage.hpp"
 struct Half {
     uint16_t x;
     operator float()const{return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(x)));}
@@ -171,7 +173,29 @@ static void check_prefill(int model,int width,int heads,int keys,int rows,int n,
     k->nb[1]++;
     assert(!engine.prepare(&scheduler,splits)&&engine.failed&&engine.used_layers()==0);
 }
+static void check_usage(){
+    cb_attention::Usage usage;
+    assert(!usage.peak(false)&&!usage.peak(true)&&!usage.joint_steps());
+    usage.record(false,8);
+    usage.record(true,0);
+    assert(usage.peak(false)==8&&!usage.peak(true)&&!usage.joint_steps());
+    usage.record(true,4);
+    usage.record(true,0);
+    usage.record(true,3);
+    usage.record(true,4);
+    assert(usage.peak(true)==4&&usage.joint_steps()==3);
+    usage.reset();
+    assert(!usage.peak(false)&&!usage.peak(true)&&!usage.joint_steps());
+    auto run=[&](int layers){
+        for(int n=0;n<10000;++n)usage.record(true,layers);
+    };
+    std::thread first(run,2),second(run,4);
+    first.join();second.join();
+    assert(!usage.peak(false)&&usage.peak(true)==4&&usage.joint_steps()==20000);
+    puts("PASS joint step count, independent peaks, inactive graphs, reset and concurrent increments");
+}
 int main(){
+    check_usage();
     using namespace cb_sparse;
     _putenv_s("CB_MODEL_ID","");_putenv_s("CB_CONTEXT","");
     Anchors a;

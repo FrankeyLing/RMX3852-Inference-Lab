@@ -1208,26 +1208,23 @@ struct ggml_backend_sched_split {
 
 #include "joint.hpp"
 #include "sparse.hpp"
+#include "usage.hpp"
 #include <atomic>
-// The per-session process serves one request at a time. Keep peak layer
-// counts per graph, so many decode steps never inflate the reported value.
-static std::atomic<int> cb_peak_layers[2]{};
+static cb_attention::Usage cb_stats;
 static std::atomic<bool> cb_setup_failure{false};
 extern "C" {
 GGML_API bool cb_setup_ok() {
     return !cb_setup_failure.load();
 }
 GGML_API void cb_reset_usage() {
-    for (auto & peak : cb_peak_layers) peak.store(0);
+    cb_stats.reset();
 }
 GGML_API int cb_usage(int joint) {
-    return cb_peak_layers[joint != 0].load();
+    return cb_stats.peak(joint != 0);
 }
+GGML_API uint64_t cb_joint_steps() {
+    return cb_stats.joint_steps();
 }
-static void cb_record(int joint, int layers) {
-    auto & peak = cb_peak_layers[joint];
-    int previous = peak.load();
-    while (previous < layers && !peak.compare_exchange_weak(previous, layers)) {}
 }
 struct ggml_backend_sched {
     bool invalid_mode;
@@ -2474,8 +2471,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     if (sched->joint && !sched->joint->finish()) return GGML_STATUS_FAILED;
     if (sched->sparse && !sched->sparse->finish()) return GGML_STATUS_FAILED;
-    if (sched->sparse) cb_record(0, sched->sparse->used_layers());
-    if (sched->joint) cb_record(1, sched->joint->used_layers());
+    if (sched->sparse) cb_stats.record(false, sched->sparse->used_layers());
+    if (sched->joint) cb_stats.record(true, sched->joint->used_layers());
     return GGML_STATUS_SUCCESS;
 }
 

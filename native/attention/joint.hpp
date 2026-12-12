@@ -300,7 +300,12 @@ public:
         if(2*half>max_values||packed>max_packed){fail("layout exceeds storage");return;}
         if(mode==1){
             constexpr int tile=32,sync_mode=2;
-            if(!gpu.init(capacity,dim,heads,kv,tile,sync_mode)){fail(gpu.error());return;}
+            bool adreno=false;
+#ifdef CB_QWEN9_ADRENO
+            adreno=model==4;
+#endif
+            if(!gpu.init(capacity,dim,heads,kv,tile,sync_mode,adreno)){fail(gpu.error());return;}
+            std::fprintf(stderr,"joint kernel=%s\n",adreno?"qwen9_adreno":"portable");
             std::fprintf(stderr,"joint accelerator=%s model=%d dim=%d heads=%d kv=%d tile=%d sync_mode=%d cache_bytes=%zu\n",
                          gpu.device(),model,dim,heads,kv,tile,sync_mode,gpu.cache_bytes());
         }

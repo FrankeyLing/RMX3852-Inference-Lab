@@ -1,4 +1,5 @@
 """Build the Android b13171 scheduler and check the upstream exported symbols."""
+import argparse
 import hashlib
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -35,7 +36,7 @@ def symbols(nm, path):
     return {line.split()[-1] for line in text.splitlines() if line.strip()}
 
 
-def build():
+def build(qwen9_adreno=False):
     tools = toolchain()
     if not UPSTREAM.is_file():
         raise SystemExit(f"Install llama.cpp b13171 Android libraries. Missing {UPSTREAM}")
@@ -53,11 +54,19 @@ def build():
         if ')attn"' in kernel or not kernel.strip():
             raise SystemExit("Cannot embed stream.cl as a C++ raw string.")
         (obj / "stream_kernel.inc").write_bytes(('R"attn(\n' + kernel + '\n)attn"\n').encode())
+        if qwen9_adreno:
+            kernel = (HERE / "qwen9_adreno.cl").read_text(encoding="utf-8")
+            if ')attn"' in kernel or not kernel.strip():
+                raise SystemExit("Cannot embed qwen9_adreno.cl as a C++ raw string.")
+            (obj / "qwen9_adreno.inc").write_bytes(('R"attn(\n' + kernel + '\n)attn"\n').encode())
+            print("Qwen3.5-9B: Adreno 735 subgroup variant (requires 64/128 lanes).")
         common = [
             TARGET, "-O3", "-DNDEBUG", "-fvisibility=hidden", "-fPIC",
             "-DGGML_BUILD", "-DGGML_SHARED", "-DGGML_SCHED_MAX_COPIES=4",
             "-Iggml/src", "-Iggml/include", "-I.", "-I", obj,
         ]
+        if qwen9_adreno:
+            common.append("-DCB_QWEN9_ADRENO=1")
 
         def compile_source(name):
             cpp = name.endswith(".cpp")
@@ -78,13 +87,21 @@ def build():
             "-Wl,-z,max-page-size=16384", "-o", lib, *objects, "-lm", "-ldl",
         ], cwd=HERE, env=env, check=True)
         subprocess.run([tools / "llvm-strip.exe", "--strip-unneeded", lib], env=env, check=True)
-        missing = required - symbols(nm, lib)
+        exports = symbols(nm, lib)
+        missing = required - exports
         if missing:
             raise SystemExit(f"Missing upstream symbols: {sorted(missing)}")
         print(f"Verified {len(required)} upstream exports.")
+        hooks = {"cb_setup_ok", "cb_reset_usage", "cb_usage", "cb_joint_steps"}
+        if missing := hooks - exports:
+            raise SystemExit(f"Missing scheduler hooks: {sorted(missing)}")
+        print(f"Verified {len(hooks)} scheduler hooks.")
         lib.replace(target)
     print(target.relative_to(ROOT), hashlib.sha256(target.read_bytes()).hexdigest())
 
 
 if __name__ == "__main__":
-    build()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qwen9-adreno", action="store_true",
+                        help="use the experimental Adreno 735 kernel for Qwen3.5-9B joint attention")
+    build(parser.parse_args().qwen9_adreno)

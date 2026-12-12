@@ -22,7 +22,9 @@ int number(const char *s,int lo,int hi) {
 }
 double ms(Clock::time_point) {return 1;}
 size_t frames=0;
+static std::vector<Text> count_frames;
 void frame(char type,const Text &s) {
+    if(type=='C') {count_frames.push_back(s);return;}
     assert(type=='P'&&s.find("\"total\":")!=Text::npos);
     ++frames;
 }
@@ -103,9 +105,11 @@ void *dlsym(void *, const char*name){
 #include "vision.hpp"
 
 #include "policy_test.hpp"
+#include "token_counts_test.hpp"
 
 int main(){
     verify_policy();
+    verify_token_counts();
     char here[2048]{};
     assert(_getcwd(here,sizeof(here))&&here[1]==':');
     Text path=Text(here+2)+"/verify.cpp";

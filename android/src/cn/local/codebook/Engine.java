@@ -108,11 +108,16 @@ public final class Engine {
             if(loaded!=model||!mode.name().equals(selected)||thinking!=budget||!this.effort.equals(effort))
                 throw new IOException("引擎返回的模型、注意力模式或思考设置与请求不一致。");
         }
-        void checkCounters(int generated,int thought,int truncated,int answer,int sparse,int joint) throws IOException{
+        void checkCounters(int generated,int thought,int truncated,int answer,int sparse,int joint,int jointSteps) throws IOException{
             if(generated<1||generated>total||thought<0||thought>budget||answer<1||answer>maximum||
                     generated!=thought+answer||truncated<0||truncated>1||budget==0&&truncated!=0||
-                    sparse<0||joint<0||!mode.sparse&&sparse!=0||!mode.joint&&joint!=0)
+                    sparse<0||joint<0||!mode.sparse&&sparse!=0||!mode.joint&&joint!=0||
+                    jointSteps<0||(joint==0)!=(jointSteps==0))
                 throw new IOException("引擎报告的生成数量或注意力模式与设置不一致。");
+        }
+        String attentionSummary(int sparse,int joint,int jointSteps){
+            return "\n已选"+mode.title+"\n峰值速读 "+sparse+" 层，双设备 "+joint+" 层"+
+                    (mode.joint?"\n图形处理器实际参与 "+jointSteps+" 步":"");
         }
     }
 
@@ -183,31 +188,83 @@ public final class Engine {
     }
 
     public interface Listener {
-        void onText(String fullText);
-        void onThinking(String fullReasoning);
+        void onOutput(Output output);
         void onProgress(String text);
     }
-    static final class ThoughtStream {
-        private static final int UPDATE_MS=100;
-        private final Listener listener;
-        private final StringBuilder content=new StringBuilder();
-        private int sent;
-        private long lastUpdate;
-        ThoughtStream(Listener listener){this.listener=listener;}
-        void append(String data,long now){
-            content.append(data);
-            if(sent==0||now-lastUpdate>=UPDATE_MS){
-                flush();
-                lastUpdate=now;
+    // Text and counters must refer to the same point in the stream, even when
+    // the user stops the worker while an update is queued on the main thread.
+    static final class Output {
+        static final Output EMPTY=new Output("","",0,0);
+        final String thinking,answer;
+        final int thoughtTokens,answerTokens;
+        Output(String thinking,String answer,int thoughtTokens,int answerTokens){
+            this.thinking=thinking;this.answer=answer;
+            this.thoughtTokens=thoughtTokens;this.answerTokens=answerTokens;
+        }
+        String status(int budget,int maximum){
+            return answerTokens>0?"正文 "+answerTokens+" / "+maximum+" 个词元":
+                    "思考 "+thoughtTokens+" / "+budget+" 个词元";
+        }
+        static String thoughtLabel(String value,int used,int budget,boolean done){
+            // Saved turns use String.trim(). Count the same range while streaming.
+            int start=0,end=value.length();
+            while(start<end&&value.charAt(start)<=' ')start++;
+            while(end>start&&value.charAt(end-1)<=' ')end--;
+            int chars=value.codePointCount(start,end);
+            String label=(done?"思考过程":"正在思考…")+(chars==0?"":"  ·  "+chars+" 个字符");
+            if(used>=0&&used<=budget&&ChatStore.validBudget(budget))
+                label+="\n已用 "+used+" / "+budget+" 个词元（含标记）";
+            return label;
+        }
+        String stopped(int budget,int maximum){
+            if(thoughtTokens==0&&answerTokens==0)return "已停止生成。";
+            return "已停止  ·  最后一次计数\n"+
+                    (thoughtTokens>0?"思考（含标记） "+thoughtTokens+" / "+budget+" 个词元":"")+
+                    (thoughtTokens>0&&answerTokens>0?"\n":"")+
+                    (answerTokens>0?status(budget,maximum):"");
+        }
+    }
+    static final class Generation {
+        private final Session cfg;
+        private final StringBuilder reasoning=new StringBuilder(),answer=new StringBuilder();
+        private Output latest=Output.EMPTY;
+        private char pending;
+        Generation(Session cfg){this.cfg=cfg;}
+        void append(char kind,String data) throws IOException{
+            if(kind=='H'){
+                if(cfg.budget==0||latest.answerTokens>0||pending=='T')
+                    throw new IOException("思考内容出现的顺序与请求不符。");
+                reasoning.append(data);
+            }else if(kind=='T'){
+                if(pending=='H'||mustThink())throw new IOException("正文之前缺少思考计数。");
+                answer.append(data);
+            }else throw new IOException("引擎返回了未知的文本类型。");
+            pending=kind;
+        }
+        private boolean mustThink(){
+            return cfg.budget>0&&cfg.model!=ModelStore.GEMMA&&latest.thoughtTokens==0;
+        }
+        // Native C frames follow the corresponding H/T fragments, including
+        // tokens with no visible characters. Publish only at those boundaries.
+        Output counts(int h,int a) throws IOException{
+            if(h<latest.thoughtTokens||h>cfg.budget||a<latest.answerTokens||a>cfg.maximum||
+                    h==0&&a==0||pending=='T'&&a==0||pending=='H'&&a!=0||
+                    a>0&&(mustThink()||h!=latest.thoughtTokens||latest.answerTokens==0&&a!=1))
+                throw new IOException("实时词元计数与生成阶段或上限不符。");
+            if(h==latest.thoughtTokens&&a==latest.answerTokens){
+                if(pending!=0)throw new IOException("引擎返回了未计数的文本。");
+                return null;
             }
+            latest=new Output(pending=='H'?reasoning.toString():latest.thinking,
+                    pending=='T'?answer.toString():latest.answer,h,a);
+            pending=0;
+            return latest;
         }
-        void flush(){
-            if(sent==content.length())return;
-            listener.onThinking(content.toString());
-            sent=content.length();
+        Output finish(int h,int a) throws IOException{
+            if(pending!=0||a<=0||h!=latest.thoughtTokens||a!=latest.answerTokens)
+                throw new IOException("实时词元计数与最终统计不一致。");
+            return latest;
         }
-        int length(){return content.length();}
-        String result(){return content.toString().trim();}
     }
     private final File lib,cache;
     private volatile Process process;
@@ -215,7 +272,7 @@ public final class Engine {
     private DataInputStream output;
     private volatile boolean cancelled;
     private volatile String identity="";
-    private String stats="",thinking="";
+    private String stats="",weights="";
     private final Object lock=new Object();
     private volatile boolean running;
     private volatile int revision=0;
@@ -226,7 +283,7 @@ public final class Engine {
         this.cache=c.getCacheDir();
     }
     String stats(){return stats;}
-    String thinking(){return thinking;}
+    int revision(){return revision;}
     boolean loaded(){Process p=process;return p!=null && p.isAlive() && !identity.isEmpty();}
     private void terminate(){
         Process p=process;process=null;identity="";
@@ -346,10 +403,22 @@ public final class Engine {
         return new String(data,StandardCharsets.UTF_8);
     }
     private static int integer(JSONObject report,String name) throws IOException {
-        Object value=report.opt(name);
+        return counter(report.opt(name));
+    }
+    static int counter(Object value) throws IOException {
         if(!(value instanceof Integer||value instanceof Long)||((Number)value).longValue()!=((Number)value).intValue())
             throw new IOException("引擎缺少有效的计数。");
         return ((Number)value).intValue();
+    }
+    static String weightSummary(int model,Object quant,Object bytes,Object params) throws IOException {
+        String expected=model==ModelStore.QWEN_SMALL?"Q4_0":"Q4_K_M";
+        if(!ModelStore.isModel(model)||!expected.equals(quant)||
+                !(bytes instanceof Long||bytes instanceof Integer)||!(params instanceof Long||params instanceof Integer))
+            throw new IOException("量化格式或权重统计与模型清单不符。");
+        long size=((Number)bytes).longValue(), n=((Number)params).longValue();
+        if(size<=0||size>ModelStore.SIZES[model]||n<=0||n>size*2||size>4.0*n)
+            throw new IOException("权重统计超出范围。");
+        return String.format(Locale.CHINA,"%s  ·  权重平均 %.4f 位/参数",expected,8.0*size/n);
     }
     private void start(File file,Session cfg,File projector,List<File> images,Listener l,int version) throws Exception {
         Plan plan=cfg.plan;
@@ -394,18 +463,19 @@ public final class Engine {
                 !kv.equals(report.getString("cache"))||report.getInt("batch")!=batch||report.getInt("ubatch")!=ubatch)
             throw new IOException("计算设备、窗口或分批大小与设置不一致。");
         if(report.optInt("images",0)!=images.size())throw new IOException("图片数量不匹配，请重新选择。");
+        weights=weightSummary(model,report.opt("quantization"),report.opt("weight_bytes"),report.opt("parameters"));
         identity=images.isEmpty()?key:"";
         android.util.Log.i("CodebookEngine","ready model="+model+" mode="+mode.name()+" ctx="+ctx+
             " thinking_budget="+cfg.budget+" effort="+cfg.effort+" device="+device+" cache="+kv+" batch="+batch+" ubatch="+ubatch+" load_ms="+report.optDouble("load_ms")+
             " images="+images.size()+" vision_load_ms="+report.optDouble("vision_load_ms",0));
     }
-    String generate(File file,int model,int ctx,Mode mode,boolean cpu,File projector,List<File> images,
+    Output generate(int version,File file,int model,int ctx,Mode mode,boolean cpu,File projector,List<File> images,
                     List<String[]> turns,String q,int max,int thinkingBudget,String effort,Listener l) throws Exception {
         long begin=SystemClock.elapsedRealtime();
-        int version;
         synchronized(lock){
+            if(version!=revision)throw new InterruptedException("已停止生成。");
             if(running)throw new IllegalStateException("上一个回答正在生成。");
-            cancelled=false;running=true;stats="";thinking="";version=revision;
+            cancelled=false;running=true;stats="";
         }
         boolean reuse=false;
         try{
@@ -419,21 +489,19 @@ public final class Engine {
             start(file,cfg,projector,images,l,version);
             l.onProgress(images.isEmpty()?"正在读取输入…":"正在读取 "+images.size()+" 张图片…");
             cfg.writeRequest(input,b);
-            StringBuilder answer=new StringBuilder();
-            ThoughtStream reasoning=new ThoughtStream(l);
+            Generation stream=new Generation(cfg);
             long first=-1;
             while(true){
                 if(cancelled||revision!=version)throw new InterruptedException();
                 int k=output.readUnsignedByte();
                 String data=receive();
-                if(k=='H'){
-                    if(cfg.budget==0||answer.length()!=0)throw new IOException("思考内容出现的顺序与请求不符。");
-                    reasoning.append(data,SystemClock.elapsedRealtime());
-                }else if(k=='T'){
-                    if(answer.length()==0)reasoning.flush();
-                    answer.append(data);
-                    if(first<0&&answer.toString().trim().length()>0)first=SystemClock.elapsedRealtime()-begin;
-                    if(first>=0)l.onText(answer.toString());
+                if(k=='H'||k=='T'){
+                    stream.append((char)k,data);
+                    if(k=='T'&&first<0&&!data.trim().isEmpty())first=SystemClock.elapsedRealtime()-begin;
+                }else if(k=='C'){
+                    JSONObject c=new JSONObject(data);
+                    Output update=stream.counts(integer(c,"thinking_tokens"),integer(c,"answer_tokens"));
+                    if(update!=null)l.onOutput(update);
                 }else if(k=='P'){
                     JSONObject p=new JSONObject(data);
                     l.onProgress("正在读取输入　"+p.getInt("done")+" / "+p.getInt("total")+" 词元");
@@ -441,17 +509,16 @@ public final class Engine {
                     reuse=images.isEmpty()&&data.contains("上下文不足");
                     throw new IOException(data);
                 }else if(k=='D'){
-                    reasoning.flush();
                     JSONObject d=new JSONObject(data);
                     long elapsed=SystemClock.elapsedRealtime()-begin;
-                    String result=answer.toString().trim();
-                    if(result.isEmpty()||first<0)throw new IOException("模型未返回正文。");
                     int generated=integer(d,"generated");
                     int thought=integer(d,"thinking_tokens"),truncated=integer(d,"thinking_truncated");
                     int answerTokens=integer(d,"answer_tokens");
                     int sparse=integer(d,"sparse_layers"),joint=integer(d,"joint_layers");
-                    cfg.checkCounters(generated,thought,truncated,answerTokens,sparse,joint);
-                    if(thought==0&&reasoning.length()>0)throw new IOException("思考计数与返回内容不符。");
+                    int jointSteps=integer(d,"joint_steps");
+                    cfg.checkCounters(generated,thought,truncated,answerTokens,sparse,joint,jointSteps);
+                    Output result=stream.finish(thought,answerTokens);
+                    if(result.answer.trim().isEmpty()||first<0)throw new IOException("模型未返回正文。");
                     int reused=d.getInt("reused");
                     int count=d.getInt("prompt");
                     double speed=d.getDouble("tps");
@@ -461,24 +528,23 @@ public final class Engine {
                         stats+=String.format(Locale.CHINA,"  ·  每秒 %.1f 个词元",speed);
                     stats+=String.format(Locale.CHINA,"\n输入 %,d  ·  复用 %,d  ·  输出 %,d",count,reused,generated);
                     stats+="\n"+ModelStore.TITLES[model]+"  ·  "+plan.description();
-                    stats+="\n已选"+mode.title+"  ·  峰值速读 "+sparse+" 层，双设备 "+joint+" 层";
+                    stats+="\n"+weights+cfg.attentionSummary(sparse,joint,jointSteps);
                     if(cfg.budget>0){
                         String strength=model!=ModelStore.HORIZON?"":"high".equals(effort)?"高":"medium".equals(effort)?"中":"低";
                         stats+="\n思考"+strength+"（含标记） "+thought+" / "+cfg.budget+" 个词元"+
-                                (thought==cfg.budget?"（已达上限）":truncated==1?"（提前结束）":"")+
-                                "  ·  正文 "+answerTokens+" / "+cfg.maximum+" 个词元";
+                                (thought==cfg.budget?"（已达上限）":truncated==1?"（提前结束）":"");
                     }
+                    stats+="\n正文 "+answerTokens+" / "+cfg.maximum+" 个词元";
                     if(!images.isEmpty()){
                         if(d.getInt("images")!=images.size()||d.getInt("image_tokens")<=0)
                             throw new IOException("模型未能读取所有图片，请重新选择。");
                         stats+="\n本轮读取 "+images.size()+" 张图片 · "+d.getInt("image_tokens")+" 个图像词元";
                     }
                     if(d.optInt("limit")==1)stats+="\n已达正文上限";
-                    thinking=reasoning.result();
                     android.util.Log.i("CodebookEngine","turn first_visible_ms="+first+" elapsed_ms="+elapsed+
                         " prompt="+count+" reused="+reused+" generated="+generated+" tps="+speed+
                         " thinking_tokens="+thought+" thinking_truncated="+truncated+" answer_tokens="+answerTokens+
-                        " sparse_layers="+sparse+" joint_layers="+joint+
+                        " sparse_layers="+sparse+" joint_layers="+joint+" joint_steps="+jointSteps+
                         " prefill_ms="+d.optDouble("prefill_ms")+" total_ms="+d.optDouble("total_ms")+" limit="+d.optInt("limit")+
                         " images="+images.size()+" image_tokens="+d.optInt("image_tokens")+" positions="+d.optInt("positions")+
                         " vision_eval_ms="+d.optDouble("vision_eval_ms",0));

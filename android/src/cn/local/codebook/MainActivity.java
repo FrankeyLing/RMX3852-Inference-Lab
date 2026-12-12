@@ -57,7 +57,6 @@ public final class MainActivity extends Activity {
     int max=1024;
     boolean busy=false,importing=false,stopping=false;
     volatile boolean destroyed=false;
-    String inFlight="";
     final ArrayList<TextView> quick=new ArrayList<>();
     int dp(int v){return Math.round(getResources().getDisplayMetrics().density*v);}
     int c(int v){return v<0?v:dp(v);}
@@ -267,7 +266,8 @@ public final class MainActivity extends Activity {
             if(!models.ready())body.addView(action("选择模型文件","选择模型文件",16,v->pick()),params(F,50));
             for(int i=0;i<messages.length();i++){
                 JSONObject m=messages.optJSONObject(i);if(m==null)continue;
-                sentQuestion(m.optString("q"),m.optString("source"),m.optString("query"),m.optInt("images"));answer(m.optString("a"),m.optString("stats"),m.optString("thinking"));
+                sentQuestion(m.optString("q"),m.optString("source"),m.optString("query"),m.optInt("images"));
+                answer(m);
             }bottom();
         }
     }
@@ -326,23 +326,25 @@ public final class MainActivity extends Activity {
             toggle.setContentDescription((expanded?"收起":"展开")+state);
             detail.setVisibility(expanded?View.VISIBLE:View.GONE);
         }
-        void update(String value,boolean done){
-            state=(done?"思考过程":"正在思考…")+(value.isEmpty()?"":"  ·  "+value.length()+" 个字符");
+        void update(String value,int used,int budget,boolean done){
+            state=Engine.Output.thoughtLabel(value,used,budget,done);
             if(expanded&&latest!=value)stream.setText(value);
             latest=value;
             showState();
         }
-        void completed(String value){
-            state="思考过程  ·  "+value.length()+" 个字符";showState();
+        void completed(String value,int used,int budget){
+            update(value,used,budget,true);
             detail.removeAllViews();
             LinearLayout previous=body;
             try{body=detail;Markdown.render(MainActivity.this,value);}
             finally{body=previous;}
         }
     }
-    void answer(String a,String meta,String reasoning){
+    void answer(JSONObject turn){
+        String a=turn.optString("a"),meta=turn.optString("stats"),reasoning=turn.optString("thinking");
         TextView head=text(TITLE,13,GREEN,true);pad(head,2,0,1,7);body.addView(head);
-        if(!reasoning.isEmpty())new ThoughtPanel().completed(reasoning);
+        if(!reasoning.isEmpty())new ThoughtPanel().completed(reasoning,
+                turn.optInt("thinking_tokens",-1),turn.optInt("thinking_budget",0));
         Markdown.render(this,a);
         LinearLayout row=box(true);row.addView(text(meta,11,MUTED,false),new LinearLayout.LayoutParams(0,W,1));row.addView(action("复制回答","复制回答",13,v->copy(a)),params(72,40));
         body.addView(row,params(F,W));space(body,6);
@@ -417,6 +419,47 @@ public final class MainActivity extends Activity {
         if(q.isEmpty()&&model==ModelStore.QWEN4&&!pictures.isEmpty())q="请按顺序描述图片中的内容。";
         sendTurn(q,"","");
     }
+    final class LiveReply implements Engine.Listener {
+        final int budget,maximum;
+        final ThoughtPanel panel;
+        final TextView live=text("正在载入本地模型…",15,MUTED,false);
+        Engine.Output current=Engine.Output.EMPTY;
+        LiveReply(ChatStore.Options request){
+            budget=request.thinking?request.budget:0;
+            maximum=request.limit;
+            panel=budget>0?new ThoughtPanel():null;
+            if(panel!=null)panel.update("",0,budget,false);
+            live.setLineSpacing(dp(3),1);pad(live,3,6,3,12);
+            body.addView(live,params(F,W));bottom();
+        }
+        public void onProgress(String msg){post(()->{
+            if(busy&&!stopping&&current==Engine.Output.EMPTY){live.setText(msg);bottom();}
+        });}
+        public void onOutput(Engine.Output update){post(()->{
+            if(!busy||stopping)return;
+            Engine.Output previous=current;
+            current=update;
+            status.setText(update.status(budget,maximum));
+            if(update.answerTokens==0){
+                boolean follow=!scroll.canScrollVertically(1);
+                boolean first=previous.thoughtTokens==0;
+                panel.update(update.thinking,update.thoughtTokens,budget,false);
+                if(first)live.setText("正在思考，完成后会显示回答…");
+                if(follow&&(first||panel.expanded))bottom();
+                return;
+            }
+            boolean first=previous.answerTokens==0;
+            if(!first&&previous.answer==update.answer)return;
+            boolean follow=!scroll.canScrollVertically(1)||body.getHeight()-scroll.getScrollY()-scroll.getHeight()<dp(110);
+            if(first&&panel!=null){
+                if(update.thinking.trim().isEmpty())panel.panel.setVisibility(View.GONE);
+                else panel.update(update.thinking,update.thoughtTokens,budget,true);
+            }
+            if(update.answer.trim().isEmpty())live.setText("正在生成正文…");
+            else{live.setTextColor(INK);live.setText(update.answer);}
+            if(follow)bottom();
+        });}
+    }
     void sendTurn(final String q,final String source,final String query){
         if(busy)return;
         if(!models.ready()){show();toast("模型文件已变化，请重新校验。");return;}
@@ -439,38 +482,23 @@ public final class MainActivity extends Activity {
             turns.add(new String[]{prompt,o.optString("a")});
         }
         if(messages.length()==0)body.removeAllViews();sentQuestion(q,source,query,images.size());
-        final int activeBudget=thinking?budget:0;
-        final ThoughtPanel panel=thinking?new ThoughtPanel():null;
-        if(panel!=null)panel.update("",false);
-        TextView live=text("正在载入本地模型…",15,MUTED,false);live.setLineSpacing(dp(3),1);pad(live,3,6,3,12);body.addView(live,params(F,W));bottom();
-        stopping=false;busy=true;inFlight="";state();int selected=max;
-        final Engine.Mode selectedMode=mode;
+        final LiveReply reply=new LiveReply(request);
+        stopping=false;busy=true;state();
+        final int version=engine.revision();
         jobs.execute(()->{
             try{
-                String a=engine.generate(models.file(),model,window,selectedMode,cpu,projector,images,turns,q,selected,activeBudget,request.nativeEffort(),new Engine.Listener(){
-                    public void onProgress(String msg){post(()->{if(busy&&!stopping&&inFlight.isEmpty()){live.setText(msg);bottom();}});}
-                    public void onThinking(String fullReasoning){post(()->{
-                        if(!busy||stopping||panel==null||!inFlight.isEmpty())return;
-                        boolean follow=!scroll.canScrollVertically(1);
-                        boolean first=panel.latest.isEmpty();
-                        panel.update(fullReasoning,false);
-                        if(first)live.setText("正在思考，完成后会显示回答…");
-                        if(follow&&(first||panel.expanded))bottom();
-                    });}
-                    public void onText(String full){post(()->{
-                    if(!busy||stopping)return;
-                    boolean follow=!scroll.canScrollVertically(1)||body.getHeight()-scroll.getScrollY()-scroll.getHeight()<dp(110);
-                    if(panel!=null&&inFlight.isEmpty())panel.update(panel.latest,true);
-                    inFlight=full;live.setTextColor(INK);live.setText(full);if(follow)bottom();
-                });}});
+                Engine.Output output=engine.generate(version,models.file(),request.model,request.window,request.mode,request.cpu,
+                        projector,images,turns,q,request.limit,reply.budget,request.nativeEffort(),reply);
                 String perf=engine.stats()+(source.isEmpty()?"":"\n已按行号或关键词选取片段");
-                String thought=thinking?engine.thinking():"";
-                post(()->finishTurn(q,a,perf,source,query,thought));
+                post(()->finishTurn(q,output,perf,source,query,reply.budget));
             }catch(Exception ex){
                 post(()->{
                     if(stopping||ex instanceof InterruptedException){
-                        if(inFlight.length()>0){finishTurn(q,inFlight,"已停止",source,query,panel==null?"":panel.latest);return;}
-                        failed(source.isEmpty()?q:source+"\n\n"+query,"已停止生成。");
+                        String stopped=reply.current.stopped(reply.budget,reply.maximum);
+                        if(!reply.current.answer.trim().isEmpty()){
+                            finishTurn(q,reply.current,stopped,source,query,reply.budget);return;
+                        }
+                        failed(source.isEmpty()?q:source+"\n\n"+query,stopped);
                     }else failed(source.isEmpty()?q:source+"\n\n"+query,ex.getMessage()==null?"没有生成回答，请重试。":ex.getMessage());
                 });
             }
@@ -480,12 +508,14 @@ public final class MainActivity extends Activity {
         scheduleIdle();busy=false;stopping=false;if(input.length()==0)input.setText(q);show();notice.setText(err);notice.setVisibility(View.VISIBLE);
     }
     void scheduleIdle(){main.removeCallbacks(idle);main.postDelayed(idle,300000);}
-    void finishTurn(String q,String a,String perf,String source,String query,String thought){
+    void finishTurn(String q,Engine.Output output,String perf,String source,String query,int activeBudget){
         scheduleIdle();
         busy=false;stopping=false;
         try {
-            JSONObject turn=new JSONObject().put("q",q).put("a",a).put("stats",perf);
-            if(thought!=null&&!thought.isEmpty())turn.put("thinking",thought);
+            JSONObject turn=new JSONObject().put("q",q).put("a",output.answer.trim()).put("stats",perf);
+            String thought=output.thinking.trim();
+            if(!thought.isEmpty())turn.put("thinking",thought).put("thinking_tokens",output.thoughtTokens)
+                    .put("thinking_budget",activeBudget);
             if(!source.isEmpty())turn.put("source",source).put("query",query);
             if(model==ModelStore.QWEN4&&!pictures.isEmpty()){
                 turn.put("images",pictures.size());

@@ -76,6 +76,7 @@ static void ggml_backend_synchronize(int b){
     if(pending){assert(ggml_backend_supports_op(b,pending));pending=nullptr;}
 }
 #include "../joint.hpp"
+#include "../usage.hpp"
 
 static uint32_t seed=0x73513171;
 static uint32_t rnd(){seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;return seed;}
@@ -153,6 +154,7 @@ static void exercise(int id,int width,int qheads,int kheads,bool head_major,bool
     Split splits[2]={{{1,host,1},0},{{id==5?3:id==1?2:1,device,1},1}};
     Scheduler sched;
     cb_joint::Engine engine(1,kheads==1);
+    cb_attention::Usage usage;
     assert(engine.ready()&&!engine.used_layers());
     double peak=0;
     auto run=[&](int actual,bool must_fail=false){
@@ -171,6 +173,7 @@ static void exercise(int id,int width,int qheads,int kheads,bool head_major,bool
         }
         assert(computed&&engine.finish());
         assert(engine.used_layers()==(rows>=256?(id==5?2:1):0));
+        usage.record(true,engine.used_layers());
         assert(q.ne[2]==heads&&k.ne[2]==kv&&v.ne[2]==kv&&y.ne[1]==heads&&!pending);
         for(size_t i=0;i<out.size();++i){
             assert(std::isfinite(out[i]));
@@ -179,6 +182,7 @@ static void exercise(int id,int width,int qheads,int kheads,bool head_major,bool
         assert(peak<.00005);
     };
     run(255);
+    assert(!usage.joint_steps()&&!usage.peak(true));
     const int first=grow?2048:257;
     run(first);run(first+1);
     randomize(k,2);randomize(v,2);randomize(k,first);
@@ -187,12 +191,15 @@ static void exercise(int id,int width,int qheads,int kheads,bool head_major,bool
     // Gemma's final shared layers may already have a single query.
     auto prefill=q;prefill.ne[1]=3;cpu.src[0]=&prefill;
     assert(engine.prepare(&sched,splits)&&engine.finish()&&!engine.used_layers());
+    usage.record(true,engine.used_layers());
+    assert(usage.joint_steps()==3);
     cpu.src[0]=&q;randomize(v,4);run(first+3);
     if(id==0||id==1){
         leading_gain=id==0?1.06f:INFINITY;
         run(first+4,true);
         leading_gain=1.f;
     }
+    assert(usage.joint_steps()==4&&usage.peak(true)==(id==5?2:1));
     std::printf("PASS id=%d dim=%d heads=%d kv=%d head_major=%d peak=%.9g\n",id,dim,heads,kv,head_major,peak);
 }
 int main(){

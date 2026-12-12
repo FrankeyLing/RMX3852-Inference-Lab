@@ -1,9 +1,11 @@
 #include "llama.h"
 #include "policy.hpp"
+#include <cstdint>
 
 extern "C" bool cb_setup_ok();
 extern "C" void cb_reset_usage();
 extern "C" int cb_usage(int joint);
+extern "C" uint64_t cb_joint_steps();
 #include "codeanchors.hpp"
 #include "ggml-backend.h"
 #include "mtmd-helper.h"
@@ -59,6 +61,8 @@ void frame(char type, const Text & body) {
     send_all(header, sizeof(header));
     send_all(body.data(), body.size());
 }
+#include "token_counts.hpp"
+
 void receive(void * ptr, size_t left) {
     char * p = static_cast<char *>(ptr);
     while (left) {
@@ -280,6 +284,12 @@ struct Session {
                 "\",\"cache\":\"" + type + "\",\"load_ms\":" + to_string(ms(start));
         ready += ",\"model\":" + to_string(config.model) + ",\"mode\":\"" + config.mode +
                  "\",\"thinking_budget\":" + to_string(config.budget) + ",\"effort\":\"" + config.effort + "\"";
+        const uint64_t bytes = llama_model_size(model.get()), params = llama_model_n_params(model.get());
+        const auto format = llama_model_ftype(model.get());
+        if (!bytes || !params || format != (config.model == 2 ? LLAMA_FTYPE_MOSTLY_Q4_0 : LLAMA_FTYPE_MOSTLY_Q4_K_M))
+            throw Error{"权重大小或量化类型与模型清单不符。"};
+        ready += ",\"weight_bytes\":" + to_string(bytes) + ",\"parameters\":" + to_string(params) +
+                 ",\"quantization\":\"" + (format == LLAMA_FTYPE_MOSTLY_Q4_0 ? "Q4_0" : "Q4_K_M") + "\"";
         if (vision) ready += ",\"images\":" + to_string(vision->pictures.size()) +
                               ",\"vision_load_ms\":" + to_string(vision->load_ms);
         ready += "}";
@@ -428,16 +438,15 @@ struct Session {
         Time first_text{};
         Time first_token{};
         Time last_token{};
-        uint32_t generated = 0;
+        TokenCounts counts;
         size_t output_size = 0;
         // Gemma generates the thought channel itself and may answer directly.
         bool allow_open = config.model == 5 && config.budget;
         bool thinking = config.budget && !allow_open;
         bool forced = false;
-        uint32_t thought = 0;
         Text header;
         const uint32_t answer_limit=limit-config.budget;
-        while (generated-thought < answer_limit) {
+        while (counts.answer_tokens() < answer_limit) {
             llama_token id = next(thinking, allow_open);
             if (allow_open) {
                 allow_open = false;
@@ -453,8 +462,8 @@ struct Session {
                      !std::strcmp(marker, "<|im_start|>") || !std::strcmp(marker,"</s>")));
             if (!thinking && stop) break;
             last_token = Clock::now();
-            if (!generated) first_token = last_token;
-            if (thinking && (id==closing || stop || thought+transition.size()>=config.budget)) {
+            if (!counts.total()) first_token = last_token;
+            if (thinking && (id==closing || stop || counts.thinking_tokens()+transition.size()>=config.budget)) {
                 forced = id!=closing;
                 thinking = false;
                 pending.clear();
@@ -463,12 +472,9 @@ struct Session {
                 // Only count tokens that are actually written to the model cache.
                 const uint32_t n=forced ? uint32_t(transition.size()) : 1;
                 decode(forced ? transition.data() : &closing, int(n), true);
-                thought+=n;
-                generated+=n;
+                counts.close_thinking(n, Clock::now());
                 continue;
             }
-            ++generated;
-            if (thinking) ++thought;
             if (id != opening) pending += piece(id);
             if (!header.empty()) {
                 const size_t n = std::min(header.size(),pending.size());
@@ -479,7 +485,8 @@ struct Session {
                     header.clear();
                 }
             }
-            Text text = extract_text(pending, generated-thought == answer_limit);
+            const bool final_answer = !thinking && counts.answer_tokens() + 1 == answer_limit;
+            Text text = extract_text(pending, final_answer);
             if (!text.empty()) {
                 output_size += text.size();
                 if (output_size > 16 * 1024 * 1024) throw Error{"输出过长，已停止生成。"};
@@ -487,9 +494,12 @@ struct Session {
                 if (!thinking && first_text == Time{} && text.find_first_not_of(" \r\n\t") != Text::npos)
                     first_text = Clock::now();
             }
-            if (generated-thought < answer_limit) decode(&id, 1, true);
+            counts.token(thinking, last_token);
+            if (!final_answer) decode(&id, 1, true);
         }
         if (first_text == Time{}) throw Error{"模型没有返回可显示的文本。"};
+        counts.finish(Clock::now());
+        const uint32_t generated = counts.total();
         const double duration = ms(first_token, last_token);
         const double rate = generated > 1 && duration > 0.0 ? 1000.0 * (generated - 1) / duration : 0.0;
         const auto end = Clock::now();
@@ -500,11 +510,11 @@ struct Session {
             "\"total_ms\":%.3f,\"tps\":%.3f,\"limit\":%u",
             count, reused, count - reused, generated,
             ms(start, first_text), ms(start, first_token), ms(pre_start, pre_end), ms(start, end),
-            rate, unsigned(generated-thought == answer_limit));
+            rate, unsigned(counts.answer_tokens() == answer_limit));
         Text report(summary);
-        report += ",\"thinking_tokens\":" + to_string(thought) + ",\"thinking_truncated\":" + to_string(forced) +
-                  ",\"answer_tokens\":" + to_string(generated-thought) + ",\"sparse_layers\":" + to_string(cb_usage(0)) +
-                  ",\"joint_layers\":" + to_string(cb_usage(1));
+        report += ",\"thinking_tokens\":" + to_string(counts.thinking_tokens()) + ",\"thinking_truncated\":" + to_string(forced) +
+                  ",\"answer_tokens\":" + to_string(counts.answer_tokens()) + ",\"sparse_layers\":" + to_string(cb_usage(0)) +
+                  ",\"joint_layers\":" + to_string(cb_usage(1)) + ",\"joint_steps\":" + to_string(cb_joint_steps());
         if (vision) report += ",\"images\":" + to_string(vision->pictures.size()) +
                 ",\"image_tokens\":" + to_string(vision->image_tokens) +
                 ",\"positions\":" + to_string(vision->positions) +
