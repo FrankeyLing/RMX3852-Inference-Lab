@@ -1,8 +1,11 @@
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
-#define STRIDE 272
-#define ACTIVE 2
+// Workgroups own four consecutive query heads. Several groups may use
+// the same key/value head without duplicating GPU cache rows.
+#define HEAD_BYTES ((DIM/32)*34)
+#define STRIDE (HEAD_BYTES*(ACTIVE/(GQA/4)))
+#define LANES (DIM/16)
 #define EMPTY -1.0e30f
-#define PART 130
+#define PART (DIM+2)
 #define WT 64
 #define RED 8
 #define WIDTH 16
@@ -16,20 +19,20 @@ void stage1(__global const char *keys, __global const char *vals,
             const uint rows, const float scale, __global const ushort *mask,
             const uint use_mask){
     const uint ti=get_local_id(0),h=get_group_id(0)%ACTIVE, t=get_group_id(0)/ACTIVE;
-    uint lane=ti&7;
+    uint lane=ti%LANES;
     uint block=lane>>1;
-    uint base=t*TILE*STRIDE+h*136;
+    uint base=t*TILE*STRIDE+(h/(GQA/4))*HEAD_BYTES;
     const uint count=min((uint)TILE, rows-t*TILE);
-    const __global float *q=query+h*512;
-    float16 q0=vload16(lane,q), q1=vload16(lane,q+128), q2=vload16(lane,q+256), q3=vload16(lane,q+384);
-    __local float4 sums[TILE*8];
+    const __global float *q=query+h*4*DIM;
+    float16 q0=vload16(lane,q), q1=vload16(lane,q+DIM), q2=vload16(lane,q+2*DIM), q3=vload16(lane,q+3*DIM);
+    __local float4 sums[TILE*LANES];
     __local float4 scores[TILE];
     __local float4 mx[8],den[8];
-    for(uint j=ti>>3;j<count;j+=8){
+    for(uint j=ti/LANES;j<count;j+=WT/LANES){
         if(use_mask && mask[t*TILE+j] == 0xfc00)continue;
         __global const char *p=keys+base+j*STRIDE+block*34;
         float16 v=convert_float16(vload16(lane&1,p+2));
-        sums[j*8+lane]=scale0(p)*(float4)(dot16(v,q0),dot16(v,q1),dot16(v,q2),dot16(v,q3));
+        sums[j*LANES+lane]=scale0(p)*(float4)(dot16(v,q0),dot16(v,q1),dot16(v,q2),dot16(v,q3));
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     for(uint j=ti;j<TILE;j+=WT){
@@ -38,7 +41,7 @@ void stage1(__global const char *keys, __global const char *vals,
             continue;
         }
         float4 a=(float4)(0);
-        for(uint i=0;i<8;i++)a+=sums[j*8+i];
+        for(uint i=0;i<LANES;i++)a+=sums[j*LANES+i];
         float bias=use_mask ? vload_half(t*TILE+j,(__global const half*)mask) : 0.0f;
         scores[j]=a*scale+bias;
     }
@@ -63,31 +66,34 @@ void stage1(__global const char *keys, __global const char *vals,
     if(ti==0){
         float4 s=den[0];
         for(uint i=1;i<8;i++)s+=den[i];
-        out[128]=maximum;
-        out[129]=s;
+        out[DIM]=maximum;
+        out[DIM+1]=s;
     }
-    float4 lo=(float4)(0),hi=lo;
-    const __global char *p=vals+base+(ti>>4)*34;
-    for(uint j=0;j<count;j++,p+=STRIDE){
-        if(use_mask && mask[t*TILE+j] == 0xfc00)continue;
-        float2 v=convert_float2(vload2(ti&15,p+2))*scale0(p);
-        lo=mad(scores[j],v.x,lo);
-        hi=mad(scores[j],v.y,hi);
+    // At widths 128, 256 and 512 one work item handles 1, 2 or 4 pairs.
+    for(uint i=ti;i<DIM/2;i+=WT){
+        float4 lo=(float4)(0),hi=lo;
+        const __global char *p=vals+base+(i>>4)*34;
+        for(uint j=0;j<count;j++,p+=STRIDE){
+            if(use_mask && mask[t*TILE+j] == 0xfc00)continue;
+            float2 v=convert_float2(vload2(i&15,p+2))*scale0(p);
+            lo=mad(scores[j],v.x,lo);
+            hi=mad(scores[j],v.y,hi);
+        }
+        out[i*2]=lo;out[i*2+1]=hi;
     }
-    out[ti*2]=lo;out[ti*2+1]=hi;
 }
 __kernel __attribute__((reqd_work_group_size(WIDTH*RED,1,1)))
 void stage2(__global const float4 *parts,__global float *result,const uint tiles){
     uint local_idx=get_local_id(0);
-    uint h=get_group_id(0)/(128/WIDTH);
+    uint h=get_group_id(0)/(DIM/WIDTH);
     uint lane=local_idx%WIDTH, row=local_idx/WIDTH;
-    uint dim=(get_group_id(0)%(128/WIDTH))*WIDTH+lane;
+    uint dim=(get_group_id(0)%(DIM/WIDTH))*WIDTH+lane;
     __global const float4 *start=parts+(h*tiles)*PART;
     float4 maximum=(float4)(EMPTY), numerator=(float4)(0),denominator=numerator;
-    for(uint j=row;j<tiles;j+=RED)maximum=fmax(maximum,start[j*PART+128]);
+    for(uint j=row;j<tiles;j+=RED)maximum=fmax(maximum,start[j*PART+DIM]);
     for(uint j=row;j<tiles;j+=RED){
-        float4 rescale=native_exp(start[j*PART+128]-maximum);
-        denominator=mad(rescale,start[j*PART+129],denominator);
+        float4 rescale=native_exp(start[j*PART+DIM]-maximum);
+        denominator=mad(rescale,start[j*PART+DIM+1],denominator);
         numerator=mad(rescale,start[j*PART+dim],numerator);
     }
     __local float4 nums[WIDTH*RED], maxes[RED], dens[RED];
@@ -104,7 +110,7 @@ void stage2(__global const float4 *parts,__global float *result,const uint tiles
             b=mad(r,dens[i],b);
         }
         float4 out=a/b;
-        result[h*512+dim]=out.x;result[h*512+128+dim]=out.y;
-        result[h*512+256+dim]=out.z;result[h*512+384+dim]=out.w;
+        result[h*4*DIM+dim]=out.x;result[h*4*DIM+DIM+dim]=out.y;
+        result[h*4*DIM+2*DIM+dim]=out.z;result[h*4*DIM+3*DIM+dim]=out.w;
     }
 }

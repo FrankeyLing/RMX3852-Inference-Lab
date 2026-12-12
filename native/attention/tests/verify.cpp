@@ -36,10 +36,10 @@ Context *ggml_init(Params){return new Context;}
 void ggml_free(Context*c){delete c;}
 void ggml_set_name(Tensor*,const char*){}
 void ggml_backend_buffer_free(int*){}
-const char *ggml_backend_name(int*){return "HTP0";}
-const char *ggml_backend_buffer_name(int*){return "HTP0";}
+const char *ggml_backend_name(int*b){return *b==1?"HTP0":"CPU";}
+const char *ggml_backend_buffer_name(int*b){return ggml_backend_name(b);}
 int *ggml_backend_buffer_get_base(int*b){return b;}
-int allocation_count=0,backend=1,fence_count=0;
+int allocation_count=0,backend=1,cpu=2,fence_count=0;
 size_t ggml_backend_buffer_get_size(int*){return 0;}
 int *ggml_backend_alloc_ctx_tensors(Context*,int*b){++allocation_count;return b;}
 Tensor *ggml_new_tensor_4d(Context*c,int type,int a,int b,int d,int e){
@@ -67,7 +67,8 @@ void ggml_backend_tensor_get_2d(Tensor*t,void*dest,size_t off,size_t n,size_t co
 bool ggml_backend_supports_op(int*,Tensor*){return true;}
 void ggml_backend_synchronize(int*){++fence_count;}
 Graph ggml_graph_view(Graph*g,int a,int b){return {b-a,g->nodes+a,99};}
-static int real,seen,visited;
+static int real,seen,visited,original_rows=8192,prefix_rows=512,expected_rows=0;
+static bool window_mask=false;
 static int ggml_backend_graph_compute_async(int*,Graph*g){
     assert(g->uid==0);
     for(int i=0;i<g->n_nodes;++i){
@@ -75,26 +76,104 @@ static int ggml_backend_graph_compute_async(int*,Graph*g){
         auto *y=g->nodes[i],*q=y->src[0],*v=y->src[2],*m=y->src[3];
         if(y->op!=GGML_OP_FLASH_ATTN_EXT)continue;
         assert(v->ne[1]==m->ne[0]&&q->ne[1]==m->ne[1]);
+        if(expected_rows)assert(v->ne[1]==expected_rows);
         int prev=-1;
         for(int row=0;row<v->ne[1];++row){
-            int pos=-1;memcpy(&pos,(char*)v->data+row*544,4);
+            int pos=-1;memcpy(&pos,(char*)v->data+row*v->nb[1],4);
             assert(pos>prev);
-            assert(pos==row||row>=512);
+            assert(pos==row||row>=prefix_rows);
             prev=pos;
             for(int j=0;j<q->ne[1];++j){
                 auto f=((uint16_t*)m->data)[j*m->ne[0]+row];
-                assert(f==(pos<real-q->ne[1]+j+1?0:0xfc00));
+                assert(f==(pos<real-q->ne[1]+j+1&&!(window_mask&&pos==0)?0:0xfc00));
             }
         }
-        assert(prev==8191);++seen;
+        assert(prev==original_rows-1);++seen;
     }
     return GGML_STATUS_SUCCESS;
 }
 #include "../sparse.hpp"
 struct Split {Graph graph;int backend_id=0;};
-struct Scheduler {int n_splits=1;bool callback_eval=false;int *backends[1]={&backend};};
+struct Scheduler {int n_splits=1;bool callback_eval=false;int *backends[2]={&backend,&cpu};};
+
+static void check_prefill(int model,int width,int heads,int keys,int rows,int n,bool transposed){
+    using namespace cb_sparse;
+    auto env=std::to_string(model);
+    _putenv_s("CB_MODEL_ID",env.c_str());
+    _putenv_s("CB_CONTEXT",model==1?"4096":"65536");
+    _putenv_s("CB_SPARSE_KEEP","1536");_putenv_s("CB_SPARSE_DECODE_KEEP","0");
+    _putenv_s("CB_JOINT","1");
+    Context c;
+    original_rows=n;real=n-37;prefix_rows=B;
+    auto *kr=ggml_new_tensor_4d(&c,GGML_TYPE_Q8_0,width,keys,n,1);
+    auto *vr=ggml_new_tensor_4d(&c,GGML_TYPE_Q8_0,width,keys,n,1);
+    auto *k=ggml_permute(&c,kr,0,2,1,3),*v=ggml_permute(&c,vr,0,2,1,3);
+    const int projection=model==3?2*width:width;
+    auto *q=transposed?ggml_new_tensor_4d(&c,GGML_TYPE_F32,width,rows,heads,1):
+        ggml_permute(&c,ggml_new_tensor_4d(&c,GGML_TYPE_F32,projection,heads,rows,1),0,2,1,3);
+    q->ne[0]=width;
+    auto *m=ggml_new_tensor_4d(&c,GGML_TYPE_F16,n,rows,1,1);
+    for(int i=0;i<n;++i)memcpy((char*)v->data+v->nb[1]*i,&i,4);
+    for(int j=0;j<rows;++j)for(int i=0;i<n;++i)
+        ((uint16_t*)m->data)[j*n+i]=i<real-rows+1+j?0:0xfc00;
+    // Force selection of the final eligible middle block via the last
+    // coordinate of the last head. A later query must not affect routing.
+    int target=n/B-4;
+    const uint16_t one=0x3c00;
+    auto *key=(char*)k->data+(target*B+16)*k->nb[1]+(keys-1)*k->nb[2]+(width/32-1)*34;
+    memcpy(key,&one,2);key[33]=11;
+    *(float*)((char*)q->data+(heads-1)*q->nb[2]+(width-1)*4)=1;
+    *(float*)((char*)q->data+(heads-1)*q->nb[2]+q->nb[1]+(width-1)*4)=-100;
+    Tensor out{};out.type=GGML_TYPE_F32;out.op=GGML_OP_FLASH_ATTN_EXT;
+    out.src[0]=q;out.src[1]=k;out.src[2]=v;out.src[3]=m;
+    Tensor extra{};Tensor *nodes[]={&extra,&out,&extra};
+    Split splits[]={{{3,nodes,1},0},{{3,nodes,2},1}};
+    Scheduler scheduler;scheduler.n_splits=2;
+    auto owner=std::make_unique<Engine>("1");
+    auto &engine=*owner;
+    const auto old_k=kr->bytes,old_v=vr->bytes,old_mask=m->bytes;
+    const int count=allocation_count;
+    auto run_both=[&](bool dense){
+        expected_rows=dense?n:1536;
+        seen=visited=0;
+        assert(engine.prepare(&scheduler,splits));
+        assert(engine.expected==2&&allocation_count==count+2);
+        for(auto &split:splits){
+            assert(engine.contains(&split.graph));
+            assert(engine.compute(scheduler.backends[split.backend_id],&split.graph));
+            assert(out.src[1]==k&&out.src[2]==v&&out.src[3]==m);
+        }
+        assert(engine.finish()&&engine.used_layers()==(dense?0:2));
+        assert(seen==2&&visited==6&&allocation_count==count+2);
+    };
+    run_both(false);
+    for(auto &p:engine.prefill){
+        assert(p.compact.ids==std::vector<int>({0,1,target,n/B-3,n/B-2,n/B-1}));
+        assert(p.compact.stride==width/32*34*keys);
+    }
+    assert(old_k==kr->bytes&&old_v==vr->bytes&&old_mask==m->bytes);
+    window_mask=true;
+    for(int j=0;j<rows;++j)((uint16_t*)m->data)[j*n]=0xfc00;
+    run_both(true);
+    window_mask=false;
+    q->ne[1]=1;
+    assert(engine.prepare(&scheduler,splits)&&!engine.contains(&splits[0].graph));
+    assert(engine.finish()&&engine.used_layers()==0);
+    q->ne[1]=rows;
+    PrefillShape invalid;
+    auto valid_stride=q->nb[1];
+    q->nb[1]=q->nb[2];
+    assert(!engine.prefill_layout(&out,invalid));
+    q->nb[1]=valid_stride;
+    if(model==5){
+        q->ne[0]=256;assert(!engine.match(&out));q->ne[0]=width;
+    }
+    k->nb[1]++;
+    assert(!engine.prepare(&scheduler,splits)&&engine.failed&&engine.used_layers()==0);
+}
 int main(){
     using namespace cb_sparse;
+    _putenv_s("CB_MODEL_ID","");_putenv_s("CB_CONTEXT","");
     Anchors a;
     assert(a.set("0, 1,10,36,62,36,36,52,53,54,55,56,57,58,255,9000"));
     std::vector<float> zero(2048,0);
@@ -165,5 +244,24 @@ int main(){
     _putenv_s("CB_SPARSE_KEEP","2816");
     auto invalid=std::make_unique<Engine>("1");
     assert(invalid->failed);
+    check_prefill(0,128,16,2,512,2048,false);
+    check_prefill(1,128,16,4,256,1792,false);
+    check_prefill(2,256,8,2,64,1792,true);
+    check_prefill(3,256,16,4,128,2048,false);
+    check_prefill(4,256,16,4,256,4096,true);
+    check_prefill(5,512,8,2,128,4096,false);
+    check_prefill(6,128,32,8,64,4096,true);
+    check_prefill(0,64,8,1,64,1792,false);
+    const PrefillShape shape{64,8,1};
+    assert(!choose_prefill({128,7,2},1792,zero.data(),samples.data(),ids));
+    zero[0]=std::numeric_limits<float>::quiet_NaN();
+    assert(!choose_prefill(shape,1792,zero.data(),samples.data(),ids));
+    _putenv_s("CB_MODEL_ID","7");
+    assert(std::make_unique<Engine>("1")->failed);
+    _putenv_s("CB_MODEL_ID","3");_putenv_s("CB_CONTEXT","2048");
+    assert(std::make_unique<Engine>("1")->failed);
+    _putenv_s("CB_CONTEXT","4096");_putenv_s("CB_SPARSE_DECODE_KEEP","4096");
+    assert(std::make_unique<Engine>("1")->failed);
+    puts("PASS all seven model IDs, CPU and Hexagon, group layouts, causal masks, explicit dense fallbacks and layer counters");
     puts("PASS one pool, complete graph, fences, routing, causal masks, anchors, refresh, session boundaries, original KV preservation, and invalid configuration rejection");
 }

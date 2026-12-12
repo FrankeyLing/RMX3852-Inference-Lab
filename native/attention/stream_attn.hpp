@@ -1,5 +1,5 @@
-// Single-owner decode queue. All inputs and outputs are the full, unoffset
-// FLASH_ATTN_EXT operands. Call begin(), run the first two groups, then finish().
+// A single in-order queue computes the trailing query heads while Hexagon
+// processes the leading heads. Persistent rows contain only the GPU's KV span.
 #pragma once
 #ifndef CL_TARGET_OPENCL_VERSION
 #define CL_TARGET_OPENCL_VERSION 120
@@ -31,16 +31,18 @@ namespace cb {
 #define CB_STREAM_SYMBOLS(F) \
     F(clGetPlatformIDs) F(clGetDeviceIDs) F(clGetDeviceInfo) F(clCreateContext) F(clCreateCommandQueue) \
     F(clCreateProgramWithSource) F(clBuildProgram) F(clGetProgramBuildInfo) F(clCreateKernel) \
-    F(clCreateBuffer) F(clSetKernelArg) F(clEnqueueWriteBuffer) F(clEnqueueNDRangeKernel) \
+    F(clCreateBuffer) F(clEnqueueCopyBuffer) F(clSetKernelArg) F(clEnqueueWriteBuffer) F(clEnqueueNDRangeKernel) \
     F(clEnqueueReadBuffer) F(clFinish) F(clFlush) F(clGetEventInfo) F(clReleaseEvent) \
     F(clReleaseMemObject) F(clReleaseKernel) F(clReleaseProgram) F(clReleaseCommandQueue) \
     F(clReleaseContext) F(clGetKernelWorkGroupInfo)
 #define CB_STREAM_OK(expr) do { const cl_int rc_ = (expr); if (rc_ != CL_SUCCESS) return fail(#expr, rc_); } while (0)
 class StreamAttention final {
-    static constexpr size_t packed = 2*4*34, width = 8*128;
+    size_t packed=0,width=0;
+    int dim_=0, groups_=0;
+    static constexpr size_t max_packed=544, max_width=2048;
     static constexpr int max_layers = 128;
     static_assert(sizeof(float)==4 && sizeof(uint16_t)==2, "expected float and half formats");
-    struct Layer { cl_mem k=nullptr, v=nullptr; int n=0; };
+    struct Layer { cl_mem k=nullptr, v=nullptr; int n=0,allocated=0; };
     Layer layers_[max_layers]{};
     struct Dispatch {
 #define CB_STREAM_DECL(name) decltype(&::name) name = nullptr;
@@ -57,9 +59,8 @@ class StreamAttention final {
     bool ready_=false, busy_=false;
     int capacity_=0, tile_=0, mode_=0, pending_=-1;
     char error_[2048]{}, device_[256]{};
-    alignas(64) float q_[width]{}, out_[width]{};
-    alignas(64) uint8_t step_[2*packed]{};
-    std::unique_ptr<uint8_t[]> staging_;
+    alignas(64) float q_[max_width]{}, out_[max_width]{};
+    alignas(64) uint8_t step_[2*max_packed]{};
     std::unique_ptr<uint16_t[]> masks_;
     static bool valid_layer(int il) { return il>=0 && il<max_layers; }
     static bool hidden(uint16_t bits) { return bits==0xfc00u || bits==0xfbffu; }
@@ -105,16 +106,27 @@ class StreamAttention final {
         if(rc!=CL_SUCCESS || !b) return fail("clCreateBuffer",rc);
         return true;
     }
-    bool upload(cl_mem dest, const void *src, int n, size_t stride) {
-        auto p=static_cast<const uint8_t*>(src)+packed;
-        for(int i=0;i<n;++i) std::memcpy(staging_.get()+size_t(i)*packed,p+size_t(i)*stride,packed);
-        CB_STREAM_OK(api.clEnqueueWriteBuffer(queue_,dest,CL_TRUE,0,size_t(n)*packed,staging_.get(),0,nullptr,nullptr));
+    bool reserve_layer(int il,int rows) {
+        auto &l=layers_[il];
+        if(rows<=l.allocated)return true;
+        // Grow in pages only when a text actually crosses the old range.
+        // Copy old contents within the device queue before the new row.
+        const int rounded=(rows+2047)&~2047;
+        const int count=rounded<capacity_?rounded:capacity_;
+        cl_mem k=nullptr,v=nullptr;
+        if(!alloc(k,CL_MEM_READ_ONLY,packed*size_t(count))||
+           !alloc(v,CL_MEM_READ_ONLY,packed*size_t(count))) {
+            free_mem(k);free_mem(v);return false;
+        }
+        if(l.n) {
+            const size_t length=size_t(l.n)*packed;
+            cl_int rc=api.clEnqueueCopyBuffer(queue_,l.k,k,0,0,length,0,nullptr,nullptr);
+            if(rc==CL_SUCCESS)rc=api.clEnqueueCopyBuffer(queue_,l.v,v,0,0,length,0,nullptr,nullptr);
+            if(rc!=CL_SUCCESS){free_mem(k);free_mem(v);return fail("resize",rc);}
+        }
+        free_mem(l.k);free_mem(l.v);
+        l.k=k;l.v=v;l.allocated=count;
         return true;
-    }
-    bool reserve_layer(int il) {
-        auto &layer=layers_[il];
-        return alloc(layer.k,CL_MEM_READ_ONLY,packed*size_t(capacity_))
-            && alloc(layer.v,CL_MEM_READ_ONLY,packed*size_t(capacity_));
     }
     template<class T> bool bind(cl_kernel k, cl_uint i, const T &val) {
         CB_STREAM_OK(api.clSetKernelArg(k,i,sizeof(T),&val));
@@ -151,16 +163,28 @@ public:
         if(busy_ || pending_>=0) drain();
         for(auto &l:layers_) l.n=0;
     }
-    // The optional fourth argument allocates layers [0,count) up front.
-    bool init(int capacity, int tile=32, int mode=2, int count=6) {
-        if(lib_ || ready_) return fail("init already called");
-        if(capacity<1 || capacity>65536 || (tile!=32 && tile!=64 && tile!=128) ||
-           mode<0 || mode>2 || count<0 || count>max_layers) return fail("invalid init arguments");
-        if(!load_api()) return false;
-        capacity_=capacity; tile_=tile; mode_=mode;
-        staging_.reset(new(std::nothrow) uint8_t[packed*size_t(capacity_)]);
+    size_t cache_bytes() const {
+        size_t bytes=0;
+        for(const auto &l:layers_) bytes+=2*packed*size_t(l.allocated);
+        return bytes;
+    }
+    bool ready() const { return ready_; }
+    bool init(int capacity,int dim,int heads,int kv,int tile,int mode) {
+        if(lib_||ready_)return fail("init already called");
+        if(capacity<1||capacity>65536||tile!=32||mode<0||mode>2||
+           (dim!=128&&dim!=256&&dim!=512)||heads<8||heads>32||heads%8||
+           kv<1||kv>8||(kv!=1&&kv%2)||heads%kv)return fail("invalid attention layout");
+        const int half_kv=kv==1?1:kv/2;
+        const int group=heads/2/half_kv;
+        if(group%4)return fail("queries must form groups of four");
+        packed=size_t(half_kv)*(dim/32)*34;
+        width=size_t(heads/2)*dim;
+        if(packed>max_packed||width>max_width)return fail("attention input exceeds bounds");
+        if(!load_api())return false;
+        dim_=dim;groups_=heads/8;
+        capacity_=capacity;tile_=tile;mode_=mode;
         masks_.reset(new(std::nothrow) uint16_t[capacity_]);
-        if(!staging_ || !masks_) return fail("host allocation failed");
+        if(!masks_)return fail("host allocation failed");
         cl_platform_id platform=nullptr;
         cl_device_id device=nullptr;
         CB_STREAM_OK(api.clGetPlatformIDs(1,&platform,nullptr));
@@ -178,8 +202,8 @@ public:
         ;
         prog_=api.clCreateProgramWithSource(ctx_,1,&source,nullptr,&rc);
         CB_STREAM_OK(rc);
-        char opts[96];
-        std::snprintf(opts,sizeof(opts),"-cl-std=CL1.2 -cl-mad-enable -DTILE=%d",tile_);
+        char opts[160];
+        std::snprintf(opts,sizeof(opts),"-cl-std=CL1.2 -cl-mad-enable -DTILE=%d -DDIM=%d -DACTIVE=%d -DGQA=%d",tile_,dim_,groups_,group);
         rc=api.clBuildProgram(prog_,1,&device,opts,nullptr,nullptr);
         if(rc!=CL_SUCCESS) {
             char log[16384]{};
@@ -198,24 +222,24 @@ public:
             CB_STREAM_OK(api.clGetKernelWorkGroupInfo(kernel,device,CL_KERNEL_LOCAL_MEM_SIZE,sizeof(bytes),&bytes,nullptr));
             if(cap<(stage?128u:64u) || bytes>local_mem) return fail("workgroup does not fit",stage);
         }
-        const size_t scratch=size_t((capacity_+tile_-1)/tile_)*2*130*16;
-        if(!alloc(query_,CL_MEM_READ_ONLY,sizeof(q_)) || !alloc(partial_,CL_MEM_READ_WRITE,scratch) ||
-           !alloc(result_,CL_MEM_WRITE_ONLY,sizeof(out_)) || !alloc(mask_,CL_MEM_READ_ONLY,size_t(capacity_)*2)) return false;
+        const size_t scratch=size_t((capacity_+tile_-1)/tile_)*groups_*(dim_+2)*16;
+        if(!alloc(query_,CL_MEM_READ_ONLY,width*sizeof(float)) || !alloc(partial_,CL_MEM_READ_WRITE,scratch) ||
+           !alloc(result_,CL_MEM_WRITE_ONLY,width*sizeof(float)) || !alloc(mask_,CL_MEM_READ_ONLY,size_t(capacity_)*2)) return false;
         if(!bind(first_,2,query_) || !bind(first_,3,partial_) || !bind(first_,7,mask_) ||
            !bind(second_,0,partial_) || !bind(second_,1,result_)) return false;
-        for(int il=0;il<count;++il) if(!reserve_layer(il)) return false;
         ready_=true;
         error_[0]=0;
         return true;
     }
-    // Both sources start at the first physical row and the first of four heads.
-    bool reset(int il, const void *k, const void *v, int realRows, size_t stride=544) {
-        if(!ready_ || busy_ || !valid_layer(il)) return fail("reset state or layer",il);
+    // reset and update take dense rows of trailing KV heads without padding.
+    bool reset(int il,const void *k,const void *v,int realRows) {
+        if(!ready_||busy_||!valid_layer(il))return fail("reset state or layer",il);
         invalidate(il);
-        if(!k || !v || realRows<1 || realRows>capacity_ || stride<2*packed ||
-           stride>SIZE_MAX/size_t(realRows)) return fail("reset row range or stride",realRows);
+        if(!k||!v||realRows<1||realRows>capacity_)return fail("reset row count",realRows);
         auto &l=layers_[il];
-        if(!reserve_layer(il) || !upload(l.k,k,realRows,stride) || !upload(l.v,v,realRows,stride)) return false;
+        if(!reserve_layer(il,realRows))return false;
+        CB_STREAM_OK(api.clEnqueueWriteBuffer(queue_,l.k,CL_TRUE,0,size_t(realRows)*packed,k,0,nullptr,nullptr));
+        CB_STREAM_OK(api.clEnqueueWriteBuffer(queue_,l.v,CL_TRUE,0,size_t(realRows)*packed,v,0,nullptr,nullptr));
         l.n=realRows;
         return true;
     }
@@ -225,8 +249,9 @@ public:
             return fail("update range or state",row);
         if(pending_>=0) drain();
         auto &l=layers_[il];
-        std::memcpy(step_,static_cast<const uint8_t*>(k)+packed,packed);
-        std::memcpy(step_+packed,static_cast<const uint8_t*>(v)+packed,packed);
+        if(!reserve_layer(il,row+1))return false;
+        std::memcpy(step_,k,packed);
+        std::memcpy(step_+packed,v,packed);
         pending_=il;
         const size_t offset=packed*size_t(row);
         const int n=l.n;
@@ -261,18 +286,18 @@ public:
         if(!bind(first_,0,l.k) || !bind(first_,1,l.v) || !bind(first_,4,tiles) ||
            !bind(first_,5,count) || !bind(first_,6,scale) || !bind(first_,8,masked) ||
            !bind(second_,2,tiles)) return false;
-        std::memcpy(q_,q+width,sizeof(q_));
-        const size_t w1=64,w2=128,g1=size_t(tiles)*2*w1,g2=2*8*w2;
+        std::memcpy(q_,q+width,width*sizeof(float));
+        const size_t w1=64,w2=128,g1=size_t(tiles)*groups_*w1,g2=size_t(groups_)*(dim_/16)*w2;
         busy_=true;
         if(masked) CB_STREAM_OK(api.clEnqueueWriteBuffer(queue_,mask_,CL_FALSE,0,2*size_t(count),masks_.get(),0,nullptr,nullptr));
-        CB_STREAM_OK(api.clEnqueueWriteBuffer(queue_,query_,CL_FALSE,0,sizeof(q_),q_,0,nullptr,nullptr));
+        CB_STREAM_OK(api.clEnqueueWriteBuffer(queue_,query_,CL_FALSE,0,width*sizeof(float),q_,0,nullptr,nullptr));
         CB_STREAM_OK(api.clEnqueueNDRangeKernel(queue_,first_,1,nullptr,&g1,&w1,0,nullptr,nullptr));
         CB_STREAM_OK(api.clEnqueueNDRangeKernel(queue_,second_,1,nullptr,&g2,&w2,0,nullptr,nullptr));
-        CB_STREAM_OK(api.clEnqueueReadBuffer(queue_,result_,CL_FALSE,0,sizeof(out_),out_,0,nullptr,&event_));
+        CB_STREAM_OK(api.clEnqueueReadBuffer(queue_,result_,CL_FALSE,0,width*sizeof(float),out_,0,nullptr,&event_));
         CB_STREAM_OK(api.clFlush(queue_));
         return true;
     }
-    // Only the final eight query heads are written, after the read event.
+    // Only the trailing query heads are written, after the read event.
     bool finish(float *out) {
         if(!busy_ || !event_ || !out) return fail("finish arguments or state");
         using Clock=std::chrono::steady_clock;
@@ -294,8 +319,8 @@ public:
         auto ev=event_;
         busy_=false; pending_=-1; event_=nullptr;
         CB_STREAM_OK(api.clReleaseEvent(ev));
-        for(float x:out_) if(!finite(x)) return fail("non-finite attention output");
-        std::memcpy(out+width,out_,sizeof(out_));
+        for(size_t i=0;i<width;++i) if(!finite(out_[i])) return fail("non-finite attention output");
+        std::memcpy(out+width,out_,width*sizeof(float));
         return true;
     }
 };

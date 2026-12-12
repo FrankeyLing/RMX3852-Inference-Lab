@@ -102,7 +102,10 @@ void *dlsym(void *, const char*name){
 #define stat _stat64
 #include "vision.hpp"
 
+#include "policy_test.hpp"
+
 int main(){
+    verify_policy();
     char here[2048]{};
     assert(_getcwd(here,sizeof(here))&&here[1]==':');
     Text path=Text(here+2)+"/verify.cpp";

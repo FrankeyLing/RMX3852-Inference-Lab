@@ -10,6 +10,70 @@
 
 namespace cb_sparse {
 constexpr int B=256,S=544,H=16,D=128,KV=4,SAMPLES=8;
+
+// One leading block, two content-selected blocks and three trailing blocks.
+// The latter cover a 512-token microbatch even with 255 padding positions.
+struct PrefillShape {
+    int width=0,heads=0,keys=0;
+    static constexpr int first=1,recent=3,keep=6*B;
+    bool valid()const{
+        return width>=64&&width<=512&&width%32==0&&heads>0&&heads<=64&&
+               keys>0&&keys<=16&&heads%keys==0;
+    }
+    int head_bytes()const{return (width/32)*34;}
+    int stride()const{return keys*head_bytes();}
+    bool operator==(const PrefillShape &s)const{
+        return width==s.width&&heads==s.heads&&keys==s.keys;
+    }
+};
+
+// Only query zero participates. At every sample, score all query heads
+// sharing a key. The strongest match over heads and samples wins the block.
+// A strict comparison preserves the older block in case of an exact tie.
+inline bool choose_prefill(const PrefillShape &shape,int n,const float *q,
+                           const uint8_t *samples,std::vector<int> &out) {
+    if(!shape.valid()||!q||!samples||n<=shape.keep||n>65536||n%B)return false;
+    const int blocks=n/B,group=shape.heads/shape.keys;
+    const int candidates=blocks-shape.first-shape.recent;
+    std::array<float,65536/B> best;
+    best.fill(-std::numeric_limits<float>::infinity());
+    for(int i=0;i<candidates;++i){
+        for(int s=0;s<SAMPLES;++s){
+            const auto *row=samples+size_t(i*SAMPLES+s)*shape.stride();
+            for(int h=0;h<shape.keys;++h){
+                const auto *key=row+h*shape.head_bytes();
+                for(int a=0;a<group;++a){
+                    const float *query=q+(h*group+a)*shape.width;
+                    float dot=0;
+                    for(int c=0;c<shape.width/32;++c){
+                        const auto *p=key+c*34;
+                        _Float16 d;
+                        memcpy(&d,p,2);
+                        float sum=0;
+#if defined(__clang__)
+#pragma clang loop vectorize(enable)
+#endif
+                        for(int j=0;j<32;++j)sum+=float(int8_t(p[j+2]))*query[c*32+j];
+                        dot+=float(d)*sum;
+                    }
+                    if(!std::isfinite(dot))return false;
+                    best[i]=std::max(best[i],dot);
+                }
+            }
+        }
+    }
+    out.clear();
+    for(int i=0;i<shape.first;++i)out.push_back(i);
+    for(int i=0;i<shape.keep/B-shape.first-shape.recent;++i){
+        const auto it=std::max_element(best.begin(),best.begin()+candidates);
+        if(!std::isfinite(*it))return false;
+        out.push_back(int(it-best.begin())+shape.first);
+        *it=-std::numeric_limits<float>::infinity();
+    }
+    std::sort(out.begin(),out.end());
+    for(int i=blocks-shape.recent;i<blocks;++i)out.push_back(i);
+    return int(out.size())==shape.keep/B;
+}
 struct Ranking {
     std::array<float,H> values{};
     int id=0;

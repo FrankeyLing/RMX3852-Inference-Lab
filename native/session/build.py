@@ -60,7 +60,7 @@ def build():
             "-fdata-sections", "-Wl,--gc-sections", "-Wl,--no-undefined", "-Wl,-z,now",
             "-Wl,-z,relro", "-Wl,-z,max-page-size=16384", "-Wl,--exclude-libs,ALL",
             "-I", HERE / "include", "-I", GGML, "session.cpp",
-            "-L", LIB, "-lllama", "-lggml", "-lggml-base", "-lm", "-ldl", "-o", exe,
+            "-L", OUTPUT, "-L", LIB, "-lllama", "-lggml", "-lggml-base", "-lm", "-ldl", "-o", exe,
         ], cwd=HERE, env=env, check=True)
         subprocess.run([tools / "llvm-strip.exe", "--strip-unneeded", exe], env=env, check=True)
         dynamic = subprocess.check_output([tools / "llvm-readelf.exe", "-h", "-d", exe], text=True)

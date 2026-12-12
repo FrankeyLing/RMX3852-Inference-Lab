@@ -15,47 +15,30 @@ import org.json.*;
 import java.io.*;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.regex.*;
 
 public final class MainActivity extends Activity {
     static final int BG=0xfff5f7f6, INK=0xff142b27, MUTED=0xff536c65, GREEN=0xff006b54,
         LINE=0xffdce6e1, PALE=0xffddf3e8, WHITE=0xffffffff, NIGHT=0xff132825, GRAY=0xffe9efec;
     int window=65536;
     int model=0;
-    static final String PREF_LFM_MODE="lfm3_mode";
-    private static final int MODE_ID=200;
-    private Engine.Mode lfmMode=Engine.Mode.QUICK;
+    private static final String TITLE="本地对话";
+    private ChatStore chats;
+    private Engine.Mode mode=Engine.Mode.FULL;
     private AlertDialog settingsDialog;
-    private boolean general,cpu;
+    private boolean cpu,thinking;
+    private int budget=ChatStore.DEFAULT_BUDGET;
+    private String effort="on";
     private final ArrayList<Pictures> pictures=new ArrayList<>();
     private LinearLayout pictureStrip;
-    private TextView codeTab,generalTab,focus,photo;
-    private String otherDraft="";
-    String key(String name){return general?"qa_"+name:name;}
-    String title(){return general?"通识问答":"离线编程";}
-    Engine.Mode activeMode(){return model==Engine.LFM3?lfmMode:Engine.Mode.FULL;}
-    String activeHardware(){return model==Engine.LFM3?lfmMode.title:Engine.plan(model,activeMode(),cpu).description();}
-    String modeDescription(Engine.Mode mode){
-        String threshold=String.format(Locale.CHINA,"%,d",Engine.JOINT_MIN);
-        switch(mode){
-            case QUICK:
-                return "Hexagon 读取长文和生成回答时只关注部分历史内容，可能漏掉相隔较远的代码依赖。";
-            case QUICK_JOINT:
-                return "速读长文时只关注部分历史内容，可能漏掉远处的依赖。生成回答时使用完整注意力，达到 "+threshold+" 个词元后由 Hexagon 和 Adreno 735 并行计算。";
-            case FULL_JOINT:
-                return "读取和生成都使用完整注意力。生成时达到 "+threshold+" 个词元后，Adreno 735 会与 Hexagon 并行计算。首次启用时要等待图形程序加载。";
-            case FULL:
-                return "Hexagon 独立完成计算，读取和生成都使用完整注意力。核对跨文件的调用关系时，建议选择此模式。";
-            default: throw new IllegalArgumentException("未知的长文模式。");
-        }
+    private TextView focus,photo;
+    String activeHardware(){
+        return Engine.plan(model,mode,cpu).description()+"  ·  "+mode.title+(thinking?"  ·  思考 "+budget:"");
     }
 
     static final String[] DEMOS={
         "用纯 Python 从头实现函数 runs(row)。输入是一维整数列表。返回每段连续非零像素的 (起点, 终点) 下标元组列表，两个端点都包含，从 0 开始编号。例如 [1,0,2,3] 返回 [(0,0),(2,3)]，空列表返回 []。只输出函数代码。",
         "用纯 Python 写函数 areas(mask, lo, hi)。mask 是只含 0 和 1 的矩形二维列表。找出所有由 1 组成的八连通区域，斜对角也相连。返回面积在闭区间 [lo, hi] 内的各区域面积，按降序排列，保留重复值。空图返回空列表。不能修改输入，不能用递归。只输出函数代码，不用第三方库。用列表作为显式栈，每次把像素压栈时立即标记为已访问。函数体内只写循环，不得调用自身或定义递归函数。要能处理一行连续的 2048 个 1。",
-        "请用中文解释下列代码，说明可能出错的边界条件，并给出一组能复现问题的测试输入。\n\n"
-    };
-    static final String[] GENERAL_DEMOS={
+        "请用中文解释下列代码，说明可能出错的边界条件，并给出一组能复现问题的测试输入。\n\n",
         "请用生活中的例子解释天空为什么是蓝色的，再解释傍晚的天空为什么会变红。",
         "一位朋友第一次来我所在的城市。请先问我三个问题，再根据我的回答规划一天的行程。",
         "请概括下面这段文字的主要观点，并列出作者给出的依据。\n\n"
@@ -69,8 +52,7 @@ public final class MainActivity extends Activity {
     Engine engine;
     ModelStore models;
     final Runnable idle=()->{engine.releaseIdle();if(!this.destroyed)state();};
-    SharedPreferences prefs;
-    JSONArray records=new JSONArray(),messages=new JSONArray();
+    JSONArray messages=new JSONArray();
     long current=0;
     int max=1024;
     boolean busy=false,importing=false,stopping=false;
@@ -104,109 +86,61 @@ public final class MainActivity extends Activity {
     void copy(String s){((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("代码",s)); if(Build.VERSION.SDK_INT<33)toast("已复制");}
     void bottom(){scroll.post(()->scroll.scrollTo(0,body.getHeight()));}
     void post(Runnable r){main.post(()->{if(!destroyed)r.run();});}
-    static boolean validLimit(int n){return n==512||n==1024||n==2048||n==4096;}
-    static int prefInt(SharedPreferences p,String name,int fallback){
-        try{return p.getInt(name,fallback);}catch(ClassCastException e){return fallback;}
-    }
-    static boolean prefFlag(SharedPreferences p,String name){
-        try{return p.getBoolean(name,false);}catch(ClassCastException e){return false;}
-    }
-    static final class GeneralOptions {
-        final int window,max;
-        final boolean cpu;
-        GeneralOptions(int window,int max,boolean cpu){this.window=window;this.max=max;this.cpu=cpu;}
-        static int defaultWindow(int id){return id==ModelStore.HORIZON?4096:Engine.GENERAL_WINDOW;}
-        static GeneralOptions read(SharedPreferences p,int id,String suffix){
-            if(!ModelStore.supports(id,true))throw new IllegalArgumentException("通识模型无效。");
-            int length=prefInt(p,"qa_window"+suffix,defaultWindow(id));
-            if(!Engine.validWindow(id,length))length=defaultWindow(id);
-            int limit=prefInt(p,"qa_max"+suffix,1024);
-            if(!validLimit(limit)||limit>=length)limit=1024;
-            return new GeneralOptions(length,limit,prefFlag(p,"qa_cpu"+suffix));
+    static List<ChatStore.Legacy> readOld(String serialized) throws JSONException {
+        JSONArray list=new JSONArray(serialized);
+        List<ChatStore.Legacy> rows=new ArrayList<>();
+        for(int i=0;i<list.length();i++){
+            JSONObject row=list.getJSONObject(i);
+            JSONArray turns=row.getJSONArray("turns");
+            rows.add(new ChatStore.Legacy(row.getLong("id"),turns.toString(),row.toString()));
         }
-        static GeneralOptions load(SharedPreferences p,int id){return read(p,id,"_"+id);}
-        void write(SharedPreferences.Editor e,int id){
-            if(!ModelStore.supports(id,true)||!Engine.validWindow(id,window)||!validLimit(max)||max>=window)
-                throw new IllegalArgumentException("通识模型设置无效。");
-            e.putInt("qa_window_"+id,window).putInt("qa_max_"+id,max).putBoolean("qa_cpu_"+id,cpu);
-        }
-        // The previous version had one set of options. Only its selected model inherits them.
-        static void migrate(SharedPreferences p){
-            if(prefFlag(p,"qa_per_model"))return;
-            int id=prefInt(p,"qa_model",ModelStore.QWEN4);
-            SharedPreferences.Editor e=p.edit();
-            if(ModelStore.supports(id,true)&&!p.contains("qa_window_"+id)&&
-                    (p.contains("qa_window")||p.contains("qa_max")||p.contains("qa_cpu")))
-                read(p,id,"").write(e,id);
-            e.putBoolean("qa_per_model",true).apply();
-        }
+        return rows;
     }
-    void availableModel(){
+    void use(ChatStore.Options options){
+        if(model!=options.model||window!=options.window||mode!=options.mode||cpu!=options.cpu||
+                thinking!=options.thinking||budget!=options.budget||!effort.equals(options.effort))engine.releaseIdle();
+        model=options.model;window=options.window;max=options.limit;mode=options.mode;cpu=options.cpu;
+        thinking=options.thinking;budget=options.budget;effort=options.effort;
         models=new ModelStore(this,model);
-        if(!models.ready()){
-            for(int j=0;j<ModelStore.COUNT;j++){
-                if(!ModelStore.supports(j,general))continue;
-                ModelStore other=new ModelStore(this,j);
-                if(other.ready()){models=other;model=j;break;}
+    }
+    void availableModel(int preferred){
+        int choice=ModelStore.isModel(preferred)?preferred:chats.selected();
+        if(!pictures.isEmpty())choice=ModelStore.QWEN4;
+        else if(!new ModelStore(this,choice).ready()){
+            for(int i=0;i<ModelStore.COUNT;i++){
+                if(ModelStore.isModel(i)&&new ModelStore(this,i).ready()){choice=i;break;}
             }
         }
-        if(general){
-            GeneralOptions options=GeneralOptions.load(prefs,model);
-            window=options.window;max=options.max;cpu=options.cpu;
-        }
-    }
-    void loadProfile(){
-        int first=ModelStore.defaultModel(general);
-        model=prefInt(prefs,key("model"),first);
-        if(!ModelStore.supports(model,general))model=first;
-        if(!general){
-            window=prefInt(prefs,"window",65536);
-            if(!Engine.validWindow(model,window))window=65536;
-            cpu=false;
-            max=prefInt(prefs,"max",1024);
-            if(!validLimit(max))max=1024;
-        }
-        availableModel();
-        records=new JSONArray();current=0;messages=new JSONArray();
-        try{records=new JSONArray(prefs.getString(key("history"),"[]"));}catch(JSONException e){toast("无法读取本机对话。");}
-        long last=prefs.getLong(key("last"),0);
-        for(int i=0;i<records.length();i++){
-            JSONObject obj=records.optJSONObject(i);
-            if(obj!=null&&obj.optLong("id")==last&&obj.optJSONArray("turns")!=null){
-                messages=obj.optJSONArray("turns");current=last;break;
-            }
-        }
-    }
-    void profile(boolean next){
-        if(busy||next==general)return;
-        hideInput();engine.releaseIdle();
-        String old=input.getText().toString();
-        input.setText(otherDraft);input.setSelection(input.length());otherDraft=old;
-        general=next;prefs.edit().putBoolean("general",next).apply();
-        loadProfile();show();
+        use(chats.options(choice));
     }
     void newConversation(){
         if(busy)return;
         engine.releaseIdle();current=0;messages=new JSONArray();input.setText("");
-        if(general)Pictures.discard(pictures);
-        prefs.edit().putLong(key("last"),0).apply();hideInput();show();
+        Pictures.discard(pictures);
+        chats.select(0,model);hideInput();show();
     }
     @Override public void onCreate(Bundle b){
         super.onCreate(b);
-        prefs=getSharedPreferences("book",MODE_PRIVATE);
-        GeneralOptions.migrate(prefs);
-        general=prefFlag(prefs,"general");
         engine=new Engine(this);
-        // Version 2.5's joint switch remains untouched; the four-way choice
-        // starts in quick mode and is remembered even when another model is used.
-        try{lfmMode=Engine.Mode.valueOf(prefs.getString(PREF_LFM_MODE,Engine.Mode.QUICK.name()));}
-        catch(IllegalArgumentException|ClassCastException ex){
-            lfmMode=Engine.Mode.QUICK;
-            prefs.edit().putString(PREF_LFM_MODE,lfmMode.name()).apply();
-            toast("长文模式无效，已恢复长文速读。");
-        }
-        loadProfile();build();show();
-        jobs.execute(()->Pictures.clearOld(this));importExtras(false);
+        TextView loading=text("正在打开本机对话…",15,MUTED,false);
+        loading.setGravity(Gravity.CENTER);loading.setBackgroundColor(BG);setContentView(loading);
+        jobs.execute(()->{
+            try{
+                ChatStore db=ChatStore.open(getSharedPreferences(ChatStore.FILE,MODE_PRIVATE),MainActivity::readOld);
+                long last=db.last();
+                JSONArray restored=new JSONArray(db.turns(last));
+                post(()->{
+                    chats=db;current=last;messages=restored;
+                    availableModel(chats.selected());build();show();importExtras(false);
+                });
+            }catch(Exception ex){
+                post(()->{
+                    loading.setText("无法打开本机对话。请检查存储空间后重新打开应用。");
+                    pad(loading,24,0,24,0);
+                });
+            }
+            Pictures.clearOld(this);
+        });
     }
     void importExtras(boolean manual){
         if(busy)return;
@@ -240,15 +174,8 @@ public final class MainActivity extends Activity {
     String errorText(Exception e){return e instanceof IOException&&e.getMessage()!=null?e.getMessage():"无法读取文件，请检查文件是否完整。";}
     void endImport(int preferred,List<String> errors){
         busy=importing=false;
-        if(ModelStore.isModel(preferred)&&(pictures.isEmpty()||!ModelStore.general(preferred)||preferred==ModelStore.QWEN4)){
-            boolean next=ModelStore.general(preferred);
-            prefs.edit().putInt(next?"qa_model":"model",preferred).apply();
-            if(general!=next)profile(next);else model=preferred;
-        }else if(general&&pictures.isEmpty()){
-            int saved=prefInt(prefs,"qa_model",model);
-            if(ModelStore.supports(saved,true)&&new ModelStore(this,saved).ready())model=saved;
-        }
-        availableModel();show();
+        if(ModelStore.isModel(preferred)&&pictures.isEmpty())chats.select(current,preferred);
+        availableModel(chats.selected());show();
         if(!errors.isEmpty()){
             new AlertDialog.Builder(this).setTitle("部分文件未能导入").setMessage(TextUtils.join("\n\n",errors))
                     .setPositiveButton("关闭",null).show();
@@ -258,19 +185,12 @@ public final class MainActivity extends Activity {
         root=box(false);root.setBackgroundColor(BG);root.setFocusableInTouchMode(true);
         LinearLayout bar=box(true);pad(bar,16,6,10,6);
         ImageView mark=new ImageView(this);mark.setImageResource(R.drawable.mark);mark.setBackground(shape(0xff093e38,11,0));bar.addView(mark,params(36,36));
-        LinearLayout name=box(false);pad(name,11,1,0,1);name.addView(text("本地模型  ▾",16,INK,true));
+        LinearLayout name=box(false);pad(name,11,1,0,1);name.addView(text(TITLE+"  ▾",16,INK,true));
         status=text("",11,GREEN,true);name.addView(status);bar.addView(name,new LinearLayout.LayoutParams(0,W,1));
         tap(name,v->settings());name.setContentDescription("模型设置");
         archive=action("历史","历史记录",14,v->history());bar.addView(archive,params(48,46));
         addChat=action("＋","新对话",24,v->newConversation());
         addChat.setBackground(shape(GRAY,12,0));bar.addView(addChat,params(40,40));bar.setMinimumHeight(dp(58));root.addView(bar,params(F,W));
-        LinearLayout tabs=box(true);tabs.setBackground(shape(GRAY,14,0));pad(tabs,3,3,3,3);
-        codeTab=action("离线编程","离线编程",15,v->profile(false));
-        generalTab=action("通识问答","通识问答",15,v->profile(true));
-        for(TextView tab:new TextView[]{codeTab,generalTab}){
-            tab.setMinHeight(dp(39));tabs.addView(tab,new LinearLayout.LayoutParams(0,W,1));
-        }
-        LinearLayout.LayoutParams tabParams=params(F,W);tabParams.setMargins(dp(15),0,dp(15),dp(5));root.addView(tabs,tabParams);
         scroll=new ScrollView(this);scroll.setVerticalScrollBarEnabled(false);scroll.setFillViewport(true);scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
         body=box(false);pad(body,16,5,16,8);scroll.addView(body,new ScrollView.LayoutParams(F,W));
         root.addView(scroll,new LinearLayout.LayoutParams(F,0,1));
@@ -284,7 +204,7 @@ public final class MainActivity extends Activity {
         input.setSaveEnabled(false);input.setMinLines(2);input.setMaxLines(7);input.setVerticalScrollBarEnabled(true);
         input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);input.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         pad(input,4,7,4,5);composer.addView(input,params(F,W));
-        LinearLayout toolbar=box(true);limit=action("","回答长度与设置",12,v->settings());pad(limit,5,0,7,0);
+        LinearLayout toolbar=box(true);limit=action("","正文上限与设置",12,v->settings());pad(limit,5,0,7,0);
         limit.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);limit.setMinHeight(dp(40));limit.setMaxLines(2);
         limit.setEllipsize(TextUtils.TruncateAt.END);toolbar.addView(limit,new LinearLayout.LayoutParams(0,W,1));
         focus=action("定位","定位片段",13,v->{if(!busy)focusSource();});
@@ -298,17 +218,12 @@ public final class MainActivity extends Activity {
     }
     void state(){
         boolean ok=models.ready();
-        for(TextView tab:new TextView[]{codeTab,generalTab}){
-            boolean selected=(tab==generalTab)==general;
-            tab.setSelected(selected);tab.setEnabled(!busy);
-            tab.setTextColor(selected?WHITE:MUTED);tab.setBackground(selected?shape(GREEN,12,0):null);
-        }
-        focus.setVisibility(general?View.GONE:View.VISIBLE);
+        focus.setEnabled(!busy);
         photo.setVisibility(model==ModelStore.QWEN4?View.VISIBLE:View.GONE);photo.setEnabled(!busy);
-        input.setHint(general?(model==ModelStore.QWEN4?"输入问题，或添加一至三张图片…":"输入问题，或添加文本文件…"):"描述需求，或粘贴一段代码…");
+        input.setHint(model==ModelStore.QWEN4?"输入问题，或添加一至三张图片…":"输入问题，或添加本机文本文件…");
         updatePictures();
         status.setText(importing?"正在准备模型":busy?"正在本机运行…":ok?(engine.loaded()?"●  已载入  ·  ":"●  本机就绪  ·  ")+String.format(Locale.CHINA,"%,d",window):"等待导入");
-        limit.setText(ModelStore.TITLES[model]+"  ·  "+max+"  ▾");
+        limit.setText(ModelStore.TITLES[model]+"  ·  正文 "+max+"  ▾");
         addChat.setEnabled(!busy);archive.setEnabled(!busy);limit.setEnabled(!busy);
         archive.setAlpha(busy?.45f:1);addChat.setAlpha(busy?.45f:1);
         submit.setText(busy?"■":"↑");submit.setTextSize(busy?17:25);submit.setContentDescription(busy?"停止生成":"发送");
@@ -320,40 +235,39 @@ public final class MainActivity extends Activity {
     void show(){
         notice.setVisibility(View.GONE);body.removeAllViews();quick.clear();state();
         composer.setVisibility(models.ready()?View.VISIBLE:View.GONE);
-        if(!models.ready()){
-            scroll.scrollTo(0,0);space(body,24);body.addView(text(general?"准备通识问答模型":"准备编程模型",23,INK,true));space(body,12);
+        if(!models.ready()&&messages.length()==0){
+            scroll.scrollTo(0,0);space(body,24);body.addView(text("准备本地模型",23,INK,true));space(body,12);
             body.addView(text("请选择本机上的模型文件。应用会校验文件内容并自动识别模型。",15,MUTED,false));
-            for(int i=0;i<ModelStore.FILES.length;i++)if(ModelStore.supports(i,general)||general&&i==ModelStore.PROJECTOR){
+            for(int i=0;i<ModelStore.FILES.length;i++)if(ModelStore.isModel(i)||i==ModelStore.PROJECTOR){
                 space(body,12);TextView file=text(ModelStore.FILES[i],13,INK,true);file.setTextIsSelectable(true);body.addView(file);
             }
-            if(general){space(body,10);body.addView(text("用 Qwen3.5-4B 看图时，请一并导入文件名含有 mmproj 的图片识别组件。",13,MUTED,false));}
+            space(body,10);body.addView(text("用 Qwen3.5-4B 看图时，请一并导入图片识别组件。",13,MUTED,false));
             space(body,22);TextView choose=action("选择模型文件","选择模型文件",16,v->pick());
             choose.setTextColor(WHITE);choose.setBackground(shape(GREEN,15,0));body.addView(choose,params(F,52));
             body.addView(action("检查本机目录","检查本机目录",14,v->importExtras(true)),params(F,44));return;
         }
         if(messages.length()==0){
             space(body,26);
-            body.addView(text(general?"今天想了解什么？":"今天想写点什么？",25,INK,true));space(body,9);
+            body.addView(text("今天想聊什么？",25,INK,true));space(body,9);
             body.addView(text("模型和对话都保存在这台手机上。",14,MUTED,false));space(body,20);
-            if(general){
-                sample("解释生活现象","为什么天空有时会变红？",0);
-                sample("规划一天的行程","先问我三个问题，再安排路线",1);
-                sample("概括文章","提炼主要观点和依据",2);
-                if(model==ModelStore.QWEN4){
-                    boolean ready=new ModelStore(this,ModelStore.PROJECTOR).ready();
-                    body.addView(action(ready?"选择图片提问":"导入图片识别组件",ready?"选择图片提问":"导入图片识别组件",14,v->pickImages()),params(F,42));
-                }
-            }else{
-                sample("写一个函数","找出一行像素中连续非零的区间",0);
-                sample("处理二值图像","按面积筛选八连通区域",1);
-                sample("检查边界条件","粘贴代码，找出能复现问题的输入",2);
+            sample("解释生活现象","为什么天空有时会变红？",3);
+            sample("写一个函数","找出一行像素中连续非零的区间",0);
+            sample("概括文章","提炼主要观点和依据",5);
+            if(model==ModelStore.QWEN4){
+                boolean ready=new ModelStore(this,ModelStore.PROJECTOR).ready();
+                String title=ready?"选择图片提问":"导入图片识别组件";
+                body.addView(action(title,title,14,v->pickImages()),params(F,42));
             }
+            sample("检查边界条件","粘贴代码，找出能复现问题的输入",2);
+            sample("规划一天的行程","先问我三个问题，再安排路线",4);
+            sample("处理二值图像","按面积筛选八连通区域",1);
             space(body,14);TextView model=text(activeHardware()+"   ·   "+String.format(Locale.CHINA,"%,d",window)+" 词元",12,MUTED,false);
             model.setGravity(Gravity.CENTER);model.setMinHeight(dp(30));body.addView(model,params(F,W));scroll.scrollTo(0,0);
         } else {
+            if(!models.ready())body.addView(action("选择模型文件","选择模型文件",16,v->pick()),params(F,50));
             for(int i=0;i<messages.length();i++){
                 JSONObject m=messages.optJSONObject(i);if(m==null)continue;
-                sentQuestion(m.optString("q"),m.optString("source"),m.optString("query"),m.optInt("images"));answer(m.optString("a"),m.optString("stats"));
+                sentQuestion(m.optString("q"),m.optString("source"),m.optString("query"),m.optInt("images"));answer(m.optString("a"),m.optString("stats"),m.optString("thinking"));
             }bottom();
         }
     }
@@ -363,9 +277,9 @@ public final class MainActivity extends Activity {
         TextView arrow=text("↗",20,GREEN,true);row.addView(arrow,params(24,32));
         row.setContentDescription(title);tap(row,v->{
             if(busy)return;
-            String demo=(general?GENERAL_DEMOS:DEMOS)[which];
+            String demo=DEMOS[which];
             Runnable fill=()->{input.setText(demo);input.setSelection(input.length());input.requestFocus();
-                if(which==2)((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).showSoftInput(input,InputMethodManager.SHOW_IMPLICIT);};
+                if(which==2||which==5)((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).showSoftInput(input,InputMethodManager.SHOW_IMPLICIT);};
             if(input.length()>0&&!input.getText().toString().equals(demo))new AlertDialog.Builder(this).setMessage("用示例替换当前草稿？").setNegativeButton("取消",null).setPositiveButton("替换",(d,w)->fill.run()).show();
             else fill.run();
         });body.addView(row,params(F,W));space(body,10);
@@ -377,9 +291,6 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams p=params(W,W);p.gravity=Gravity.END;p.setMargins(dp(18),dp(10),0,dp(16));body.addView(t,p);
     }
 
-    void prose(String s){
-        s=s.trim();if(s.isEmpty())return;TextView v=text(s,16,INK,false);v.setTextIsSelectable(true);v.setLineSpacing(dp(4),1);pad(v,2,2,2,7);body.addView(v,params(F,W));
-    }
     void codeBlock(String lang,String code){
         LinearLayout panel=box(false);panel.setBackground(shape(NIGHT,14,0));LinearLayout bar=box(true);pad(bar,13,2,6,2);
         TextView label=text(lang.isEmpty()?"代码":lang,12,0xff9acbb7,true);label.setSingleLine(true);bar.addView(label,new LinearLayout.LayoutParams(0,W,1));
@@ -389,12 +300,50 @@ public final class MainActivity extends Activity {
         TextView src=text(code,14,0xffedfff8,false);src.setTypeface(Typeface.MONOSPACE);src.setLineSpacing(dp(3),1);src.setTextIsSelectable(true);
         pad(src,13,1,14,14);hv.addView(src,new FrameLayout.LayoutParams(W,W));panel.addView(hv,params(F,W));body.addView(panel,params(F,W));space(body,8);
     }
-    void answer(String a,String meta){
-        TextView head=text(title(),13,GREEN,true);pad(head,2,0,1,7);body.addView(head);
-        String fence="\u0060\u0060\u0060";
-        Matcher m=Pattern.compile(fence+"([^\\n]*)\\n([\\s\\S]*?)(?:"+fence+"|\\z)").matcher(a);
-        int pos=0;while(m.find()){prose(a.substring(pos,m.start()));codeBlock(m.group(1).trim(),m.group(2).replaceFirst("\\r?\\n$",""));pos=m.end();}
-        prose(a.substring(pos));
+    final class ThoughtPanel {
+        final LinearLayout panel=box(false);
+        final LinearLayout detail=box(false);
+        final TextView toggle=text("",13,GREEN,true);
+        final TextView stream=text("",14,MUTED,false);
+        boolean expanded;
+        String state="",latest="";
+        ThoughtPanel(){
+            panel.setBackground(shape(0xffeef3f0,12,LINE));pad(panel,12,1,12,4);
+            toggle.setGravity(Gravity.CENTER_VERTICAL);toggle.setMinHeight(dp(40));
+            panel.addView(toggle,params(F,W));panel.addView(detail,params(F,W));
+            detail.addView(stream,params(F,W));pad(detail,0,2,0,8);
+            stream.setTextIsSelectable(true);
+            tap(toggle,v->{
+                expanded=!expanded;
+                if(expanded&&stream.getParent()==detail)stream.setText(latest);
+                showState();
+            });
+            showState();
+            body.addView(panel,params(F,W));space(body,8);
+        }
+        void showState(){
+            toggle.setText((expanded?"▾  ":"▸  ")+state);
+            toggle.setContentDescription((expanded?"收起":"展开")+state);
+            detail.setVisibility(expanded?View.VISIBLE:View.GONE);
+        }
+        void update(String value,boolean done){
+            state=(done?"思考过程":"正在思考…")+(value.isEmpty()?"":"  ·  "+value.length()+" 个字符");
+            if(expanded&&latest!=value)stream.setText(value);
+            latest=value;
+            showState();
+        }
+        void completed(String value){
+            state="思考过程  ·  "+value.length()+" 个字符";showState();
+            detail.removeAllViews();
+            LinearLayout previous=body;
+            try{body=detail;Markdown.render(MainActivity.this,value);}
+            finally{body=previous;}
+        }
+    }
+    void answer(String a,String meta,String reasoning){
+        TextView head=text(TITLE,13,GREEN,true);pad(head,2,0,1,7);body.addView(head);
+        if(!reasoning.isEmpty())new ThoughtPanel().completed(reasoning);
+        Markdown.render(this,a);
         LinearLayout row=box(true);row.addView(text(meta,11,MUTED,false),new LinearLayout.LayoutParams(0,W,1));row.addView(action("复制回答","复制回答",13,v->copy(a)),params(72,40));
         body.addView(row,params(F,W));space(body,6);
     }
@@ -447,7 +396,7 @@ public final class MainActivity extends Activity {
     }
     void sentQuestion(String q,String source,String query,int images){
         if(source.isEmpty()){user((images==0?"":"附图 "+images+" 张  ·  仅本轮读取\n")+q);return;}
-        user("节选提问  ·  "+query);
+        user((images==0?"":"附图 "+images+" 张  ·  仅本轮读取\n")+"节选提问  ·  "+query);
         LinearLayout row=box(true);
         row.addView(action("查看节选","查看节选",13,v->showText("发送给模型的内容",q)),new LinearLayout.LayoutParams(0,dp(40),1));
         row.addView(action("查看原文","查看原文",13,v->showText("本地原文",source)),new LinearLayout.LayoutParams(0,dp(40),1));
@@ -472,6 +421,10 @@ public final class MainActivity extends Activity {
         if(busy)return;
         if(!models.ready()){show();toast("模型文件已变化，请重新校验。");return;}
         if(q.isEmpty()){toast("请先输入问题");return;}
+        if(!pictures.isEmpty()&&model!=ModelStore.QWEN4){toast("请切换到 Qwen3.5-4B 后发送图片。");return;}
+        final ChatStore.Options request;
+        try{request=new ChatStore.Options(model,window,max,mode,cpu,thinking,budget,effort);}
+        catch(IllegalArgumentException e){toast(e.getMessage());return;}
         final List<File> images=new ArrayList<>();
         if(model==ModelStore.QWEN4)for(Pictures p:pictures)images.add(p.file);
         ModelStore vision=images.isEmpty()?null:new ModelStore(this,ModelStore.PROJECTOR);
@@ -486,23 +439,37 @@ public final class MainActivity extends Activity {
             turns.add(new String[]{prompt,o.optString("a")});
         }
         if(messages.length()==0)body.removeAllViews();sentQuestion(q,source,query,images.size());
+        final int activeBudget=thinking?budget:0;
+        final ThoughtPanel panel=thinking?new ThoughtPanel():null;
+        if(panel!=null)panel.update("",false);
         TextView live=text("正在载入本地模型…",15,MUTED,false);live.setLineSpacing(dp(3),1);pad(live,3,6,3,12);body.addView(live,params(F,W));bottom();
         stopping=false;busy=true;inFlight="";state();int selected=max;
-        final Engine.Mode mode=activeMode();
+        final Engine.Mode selectedMode=mode;
         jobs.execute(()->{
             try{
-                String a=engine.generate(models.file(),model,window,mode,cpu,projector,images,turns,q,selected,new Engine.Listener(){
+                String a=engine.generate(models.file(),model,window,selectedMode,cpu,projector,images,turns,q,selected,activeBudget,request.nativeEffort(),new Engine.Listener(){
                     public void onProgress(String msg){post(()->{if(busy&&!stopping&&inFlight.isEmpty()){live.setText(msg);bottom();}});}
+                    public void onThinking(String fullReasoning){post(()->{
+                        if(!busy||stopping||panel==null||!inFlight.isEmpty())return;
+                        boolean follow=!scroll.canScrollVertically(1);
+                        boolean first=panel.latest.isEmpty();
+                        panel.update(fullReasoning,false);
+                        if(first)live.setText("正在思考，完成后会显示回答…");
+                        if(follow&&(first||panel.expanded))bottom();
+                    });}
                     public void onText(String full){post(()->{
                     if(!busy||stopping)return;
                     boolean follow=!scroll.canScrollVertically(1)||body.getHeight()-scroll.getScrollY()-scroll.getHeight()<dp(110);
+                    if(panel!=null&&inFlight.isEmpty())panel.update(panel.latest,true);
                     inFlight=full;live.setTextColor(INK);live.setText(full);if(follow)bottom();
                 });}});
-                String perf=engine.stats()+(source.isEmpty()?"":"\n已按行号或关键词选取片段");post(()->finishTurn(q,a,perf,source,query));
+                String perf=engine.stats()+(source.isEmpty()?"":"\n已按行号或关键词选取片段");
+                String thought=thinking?engine.thinking():"";
+                post(()->finishTurn(q,a,perf,source,query,thought));
             }catch(Exception ex){
                 post(()->{
                     if(stopping||ex instanceof InterruptedException){
-                        if(inFlight.length()>0){finishTurn(q,inFlight,"已停止",source,query);return;}
+                        if(inFlight.length()>0){finishTurn(q,inFlight,"已停止",source,query,panel==null?"":panel.latest);return;}
                         failed(source.isEmpty()?q:source+"\n\n"+query,"已停止生成。");
                     }else failed(source.isEmpty()?q:source+"\n\n"+query,ex.getMessage()==null?"没有生成回答，请重试。":ex.getMessage());
                 });
@@ -513,168 +480,257 @@ public final class MainActivity extends Activity {
         scheduleIdle();busy=false;stopping=false;if(input.length()==0)input.setText(q);show();notice.setText(err);notice.setVisibility(View.VISIBLE);
     }
     void scheduleIdle(){main.removeCallbacks(idle);main.postDelayed(idle,300000);}
-    void finishTurn(String q,String a,String perf,String source,String query){
+    void finishTurn(String q,String a,String perf,String source,String query,String thought){
         scheduleIdle();
         busy=false;stopping=false;
         try {
             JSONObject turn=new JSONObject().put("q",q).put("a",a).put("stats",perf);
+            if(thought!=null&&!thought.isEmpty())turn.put("thinking",thought);
             if(!source.isEmpty())turn.put("source",source).put("query",query);
             if(model==ModelStore.QWEN4&&!pictures.isEmpty()){
                 turn.put("images",pictures.size());
                 Pictures.discard(pictures);
             }
             messages.put(turn);
-            if(current==0)current=System.currentTimeMillis();
-            JSONArray n=new JSONArray();n.put(new JSONObject().put("id",current).put("turns",messages));
-            for(int i=0;i<records.length();i++){JSONObject old=records.optJSONObject(i);if(old!=null&&old.optLong("id")!=current)n.put(old);}
-            records=n;store();
-        }catch(Exception ex){toast("本次对话未能保存");}show();bottom();
+            current=chats.save(current,model,messages.toString());
+        }catch(Exception ex){toast("本次对话未能保存。");}show();bottom();
     }
-    void store(){prefs.edit().putString(key("history"),records.toString()).putLong(key("last"),current).apply();}
+    void openConversation(long id){
+        if(busy)return;
+        try{
+            JSONArray restored=new JSONArray(chats.turns(id));
+            engine.releaseIdle();Pictures.discard(pictures);
+            current=id;messages=restored;
+            availableModel(chats.modelFor(id));chats.select(current,model);
+            input.setText("");hideInput();show();
+        }catch(Exception e){toast("无法打开这段对话。");}
+    }
     void history(){
         if(busy)return;
-        if(records.length()==0){toast("还没有保存的对话");return;}
-        String[] lines=new String[records.length()];
+        List<Long> entries=chats.entries();
+        if(entries.isEmpty()){toast("还没有保存的对话");return;}
+        String[] lines=new String[entries.size()];
         for(int i=0;i<lines.length;i++){
-            JSONObject first=records.optJSONObject(i).optJSONArray("turns").optJSONObject(0);String q=first.optString("query",first.optString("q")).replace('\n',' ');
-            lines[i]=q.length()>34?q.substring(0,34)+"…":q;
+            long id=entries.get(i);
+            String q="未命名对话";
+            try{
+                JSONObject first=new JSONArray(chats.turns(id)).optJSONObject(0);
+                if(first!=null)q=first.optString("query",first.optString("q",q)).replace('\n',' ');
+            }catch(JSONException ex){q="无法读取对话内容";}
+            String prefix=id==current?"当前 · ":id==chats.previous()?"上次打开 · ":"";
+            lines[i]=prefix+(q.length()>34?q.substring(0,34)+"…":q);
         }
-        AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle(title()+"  ·  本机对话").setItems(lines,(d,i)->{
-            engine.releaseIdle();JSONObject row=records.optJSONObject(i);current=row.optLong("id");messages=row.optJSONArray("turns");
-            if(general)Pictures.discard(pictures);
-            prefs.edit().putLong(key("last"),current).apply();input.setText("");hideInput();show();
+        AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle("本机对话").setItems(lines,(d,i)->{
+            long id=entries.get(i);
+            if(current==id)return;
+            if(input.length()>0||!pictures.isEmpty()){
+                new AlertDialog.Builder(this).setTitle("切换对话？").setMessage("切换后会清空当前草稿和附图。")
+                    .setNegativeButton("取消",null).setPositiveButton("切换",(other,w)->openConversation(id)).show();
+            }else openConversation(id);
         }).setNegativeButton("关闭",null);
         if(current!=0)b.setNeutralButton("删除当前对话",(d,i)->new AlertDialog.Builder(this).setTitle("删除当前对话？")
-          .setMessage("这段对话将从手机中删除。").setNegativeButton("取消",null).setPositiveButton("删除",(dd,w)->{
-              for(int j=0;j<records.length();j++)if(records.optJSONObject(j).optLong("id")==current){records.remove(j);break;}
-              engine.releaseIdle();current=0;messages=new JSONArray();if(general)Pictures.discard(pictures);store();show();
+          .setMessage(chats.migrated(current)?"应用会一并删除这段对话在旧版中的记录。":"这段对话将从手机中删除。")
+          .setNegativeButton("取消",null).setPositiveButton("删除",(dd,w)->{
+              try{
+                  chats.remove(current);engine.releaseIdle();current=0;messages=new JSONArray();show();
+              }catch(Exception e){toast("无法核对原记录，本次未删除对话。");}
           }).show());
         b.show();
+    }
+    final class SettingsPanel {
+        static final int QUICK=401,FULL=402,CONTEXT=100000,ANSWER=200000,BUDGET=300000;
+        static final int LOW=501,MEDIUM=502,HIGH=503;
+        final LinearLayout column=box(false);
+        final RadioGroup modelsGroup=new RadioGroup(MainActivity.this),attention=new RadioGroup(MainActivity.this),
+                windows=new RadioGroup(MainActivity.this),limits=new RadioGroup(MainActivity.this),
+                budgets=new RadioGroup(MainActivity.this),levels=new RadioGroup(MainActivity.this);
+        final TextView budgetTitle=text("思考上限（词元）",13,INK,true),
+                levelTitle=text("模型原生思考强度",13,INK,true),
+                levelHint=text("模型会按所选强度使用不同的思考标记。三档共用下方的思考上限。",13,MUTED,false);
+        final CheckBox compatible=new CheckBox(MainActivity.this),dual=new CheckBox(MainActivity.this),
+                think=new CheckBox(MainActivity.this);
+        final TextView description=text("",13,MUTED,false),remaining=text("",13,GREEN,false),
+                thinkingInfo=text("",13,MUTED,false),visual=text("",13,MUTED,false);
+        final ChatStore.Options[] pending=new ChatStore.Options[ModelStore.COUNT];
+        final boolean compact=getResources().getConfiguration().screenWidthDp<380||
+                getResources().getConfiguration().fontScale>1.1f;
+        int active=model;
+        boolean changing;
+        void section(String title){
+            space(column,9);column.addView(text(title,14,INK,true),params(F,W));space(column,3);
+        }
+        RadioButton radio(RadioGroup group,int id,String label,boolean horizontal){
+            RadioButton item=new RadioButton(MainActivity.this);
+            item.setId(id);item.setText(label);item.setTextSize(horizontal?13:14);
+            item.setMinHeight(dp(41));
+            group.addView(item,horizontal?new RadioGroup.LayoutParams(0,W,1):new RadioGroup.LayoutParams(F,W));
+            return item;
+        }
+        void checkBox(CheckBox box,String name){
+            box.setText(name);box.setTextSize(14);box.setMinHeight(dp(42));column.addView(box,params(F,W));
+        }
+        void numbers(RadioGroup group,int offset,int[] values){
+            boolean horizontal=!compact&&values.length<=4;
+            group.setOrientation(horizontal?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL);
+            group.clearCheck();group.removeAllViews();
+            for(int n:values)radio(group,offset+n,offset==CONTEXT?String.format(Locale.CHINA,"%,d",n):String.valueOf(n),horizontal);
+        }
+        SettingsPanel(){
+            pad(column,18,2,18,12);
+            section("选择模型");
+            for(int i=0;i<ModelStore.COUNT;i++){
+                if(!ModelStore.isModel(i))continue;
+                boolean ready=new ModelStore(MainActivity.this,i).ready();
+                String note=!ready?"  ·  待导入":i==ModelStore.QWEN4?"  ·  支持图片":"";
+                RadioButton item=radio(modelsGroup,100+i,ModelStore.TITLES[i]+note,false);
+                item.setEnabled(ready||i==model);
+            }
+            modelsGroup.check(100+model);column.addView(modelsGroup,params(F,W));
+            column.addView(action("导入本机模型或图片识别组件","导入其他本地模型",14,v->chooseExtra()),params(F,42));
+            column.addView(action("检查本机目录","检查本机目录",14,v->importExtras(true)),params(F,42));
+            section("注意力");
+            attention.setOrientation(compact?LinearLayout.VERTICAL:LinearLayout.HORIZONTAL);
+            radio(attention,QUICK,"长文速读",!compact);radio(attention,FULL,"完整注意力",!compact);
+            column.addView(attention,params(F,W));
+            checkBox(dual,"双设备");
+            checkBox(compatible,"兼容模式 · 使用中央处理器");
+            description.setBackground(shape(PALE,12,0));pad(description,12,9,12,9);
+            column.addView(description,params(F,W));
+            section("上下文窗口");
+            column.addView(windows,params(F,W));
+            section("正文上限（词元）");
+            numbers(limits,ANSWER,new int[]{512,1024,2048,4096});column.addView(limits,params(F,W));
+            column.addView(remaining,params(F,W));
+            space(column,4);checkBox(think,"思考模式");
+            levels.setOrientation(LinearLayout.HORIZONTAL);
+            radio(levels,LOW,"低",true);radio(levels,MEDIUM,"中",true);radio(levels,HIGH,"高",true);
+            column.addView(levelTitle,params(F,W));column.addView(levels,params(F,W));
+            pad(levelHint,0,0,0,9);column.addView(levelHint,params(F,W));
+            column.addView(budgetTitle,params(F,W));
+            numbers(budgets,BUDGET,new int[]{ChatStore.DEFAULT_BUDGET,4096,8192});column.addView(budgets,params(F,W));
+            column.addView(thinkingInfo,params(F,W));
+            space(column,10);column.addView(visual,params(F,W));
+            column.addView(text("模型会把文字拆成小段，每段叫一个词元。输入越长，首次读取就越慢。闲置五分钟后，应用会释放推理内存。",13,MUTED,false));
+            modelsGroup.setOnCheckedChangeListener((g,id)->{
+                int choice=id-100;
+                if(changing||choice==active||!ModelStore.isModel(choice))return;
+                if(!pictures.isEmpty()&&choice!=ModelStore.QWEN4){
+                    changing=true;modelsGroup.check(100+active);changing=false;
+                    toast("草稿中有图片，请先移除图片再切换模型。");return;
+                }
+                try{
+                    pending[active]=value();
+                    load(choice);
+                }catch(IllegalArgumentException e){
+                    changing=true;modelsGroup.check(100+active);changing=false;toast(e.getMessage());
+                }
+            });
+            attention.setOnCheckedChangeListener((g,id)->refresh());
+            compatible.setOnCheckedChangeListener((v,on)->refresh());
+            dual.setOnCheckedChangeListener((v,on)->refresh());
+            windows.setOnCheckedChangeListener((g,id)->refresh());
+            limits.setOnCheckedChangeListener((g,id)->refresh());
+            budgets.setOnCheckedChangeListener((g,id)->refresh());
+            think.setOnCheckedChangeListener((v,on)->refresh());
+            load(model);
+        }
+        void load(int id){
+            ChatStore.Options options=pending[id]==null?chats.options(id):pending[id];
+            changing=true;
+            try{
+                active=id;
+                numbers(windows,CONTEXT,Engine.windows(id));windows.check(CONTEXT+options.window);
+                limits.check(ANSWER+options.limit);budgets.check(BUDGET+options.budget);
+                levels.check("low".equals(options.effort)?LOW:"medium".equals(options.effort)?MEDIUM:HIGH);
+                attention.check(options.mode.sparse?QUICK:FULL);
+                dual.setChecked(options.mode.joint);compatible.setChecked(options.cpu);
+                think.setChecked(options.thinking);
+                visual.setVisibility(id==ModelStore.QWEN4?View.VISIBLE:View.GONE);
+                if(id==ModelStore.QWEN4)visual.setText(new ModelStore(MainActivity.this,ModelStore.PROJECTOR).ready()?
+                    "图片识别组件已就绪。带图提问时，模型只读取本轮图片和问题。":"看图前，请导入图片识别组件。");
+            }finally{changing=false;}
+            refresh();
+        }
+        void refresh(){
+            if(changing)return;
+            changing=true;
+            try{
+                boolean supported=ChatStore.supportsCpu(active);
+                compatible.setVisibility(supported?View.VISIBLE:View.GONE);
+                if(!supported)compatible.setChecked(false);
+                boolean locked=compatible.isChecked();
+                if(locked){attention.check(FULL);dual.setChecked(false);}
+                for(int i=0;i<attention.getChildCount();i++)attention.getChildAt(i).setEnabled(!locked);
+                dual.setEnabled(!locked);
+                boolean quick=attention.getCheckedRadioButtonId()==QUICK;
+                String note=locked?"兼容模式使用完整注意力，由中央处理器单独计算。":
+                    quick?"短输入使用常规计算。速读会读入全部词元，但只关注部分历史，可能漏掉相隔较远的细节。":
+                    "模型会使用完整注意力。";
+                if(dual.isChecked())note+="输入足够长时，应用会按需启用双设备计算。";
+                description.setText(note);
+                int size=windows.getCheckedRadioButtonId()-CONTEXT;
+                if(!Engine.validWindow(active,size))return;
+                int limit=limits.getCheckedRadioButtonId()-ANSWER;
+                int amount=budgets.getCheckedRadioButtonId()-BUDGET;
+                if(!ChatStore.validLimit(limit)||!ChatStore.validBudget(amount))return;
+                boolean available=Engine.supportsThinking(active);
+                if(!available)think.setChecked(false);
+                think.setEnabled(available);
+                int startWindow=ChatStore.minimumWindow(active,limit,ChatStore.DEFAULT_BUDGET);
+                String blocked=String.format(Locale.CHINA,
+                        "开启思考至少需要 %,d 个词元的窗口。请扩大窗口或降低正文上限。",startWindow);
+                if(think.isChecked()&&size<startWindow){
+                    think.setChecked(false);
+                    toast(blocked);
+                }else if(think.isChecked()&&ChatStore.totalOutput(limit,amount)>=size){
+                    // A larger budget may have been saved before the window was shortened with thinking off.
+                    amount=ChatStore.DEFAULT_BUDGET;
+                    budgets.check(BUDGET+amount);
+                    toast("原思考上限超出当前窗口，已选用 2,048 个词元。");
+                }
+                int reserved=think.isChecked()?amount:0;
+                int total=ChatStore.totalOutput(limit,reserved);
+                int minimum=ChatStore.minimumWindow(active,limit,reserved);
+                for(int i=0;i<windows.getChildCount();i++){
+                    View item=windows.getChildAt(i);item.setEnabled(item.getId()-CONTEXT>=minimum);
+                }
+                for(int i=0;i<limits.getChildCount();i++){
+                    View item=limits.getChildAt(i);item.setEnabled(ChatStore.totalOutput(item.getId()-ANSWER,reserved)<size);
+                }
+                for(int i=0;i<budgets.getChildCount();i++){
+                    View item=budgets.getChildAt(i);item.setEnabled(ChatStore.totalOutput(limit,item.getId()-BUDGET)<size);
+                }
+                remaining.setText(String.format(Locale.CHINA,
+                        "当前设置至少需要 %,d 个词元的窗口。预留 %,d 个词元用于输出后，输入可用 %,d 个词元，包含对话、附件和格式标记。",
+                        minimum,total,size-total));
+                budgets.setVisibility(think.isChecked()?View.VISIBLE:View.GONE);
+                budgetTitle.setVisibility(budgets.getVisibility());
+                int levelVisibility=think.isChecked()&&active==ModelStore.HORIZON?View.VISIBLE:View.GONE;
+                levels.setVisibility(levelVisibility);levelTitle.setVisibility(levelVisibility);levelHint.setVisibility(levelVisibility);
+                thinkingInfo.setText(!available?"此模型不支持思考模式。":size<startWindow?blocked:!think.isChecked()?
+                    "开启后可以展开查看思考过程。思考会额外预留至少 2,048 个词元。":
+                    String.format(Locale.CHINA,"思考最多使用 %,d 个词元（含格式标记），正文可另用 %,d 个词元。",amount,limit));
+            }finally{changing=false;}
+        }
+        ChatStore.Options value(){
+            int option=attention.getCheckedRadioButtonId();
+            if(option!=QUICK&&option!=FULL)throw new IllegalArgumentException("请选择注意力模式。");
+            int level=levels.getCheckedRadioButtonId();
+            if(active==ModelStore.HORIZON&&level!=LOW&&level!=MEDIUM&&level!=HIGH)
+                throw new IllegalArgumentException("请选择思考强度。");
+            String effort=active!=ModelStore.HORIZON?"on":level==LOW?"low":level==MEDIUM?"medium":"high";
+            return new ChatStore.Options(active,windows.getCheckedRadioButtonId()-CONTEXT,
+                    limits.getCheckedRadioButtonId()-ANSWER,ChatStore.mode(option==QUICK,dual.isChecked()),
+                    compatible.isChecked(),think.isChecked(),budgets.getCheckedRadioButtonId()-BUDGET,effort);
+        }
     }
     void settings(){
         if(busy||destroyed||isFinishing()||settingsDialog!=null&&settingsDialog.isShowing())return;
         hideInput();
-        LinearLayout p=box(false);pad(p,20,8,20,8);
-        p.addView(text("选择模型",14,INK,true));space(p,3);
-        RadioGroup modelsGroup=new RadioGroup(this);
-        for(int i=0;i<ModelStore.COUNT;i++){
-            if(!ModelStore.supports(i,general))continue;
-            ModelStore m=new ModelStore(this,i);
-            if(!m.ready()&&model!=i)continue;
-            String detail=i==2?"   ·   快速查找":i==1?"   ·   日常编程":i==ModelStore.QWEN4?"   ·   支持看图":"";
-            RadioButton rb=new RadioButton(this);rb.setId(100+i);rb.setText(ModelStore.TITLES[i]+detail);rb.setTextSize(14);
-            rb.setMinHeight(dp(40));modelsGroup.addView(rb,new RadioGroup.LayoutParams(F,W));
-        }
-        modelsGroup.check(100+model);p.addView(modelsGroup,params(F,W));
-        LinearLayout longText=box(false);space(longText,7);
-        longText.addView(text("长文模式",14,INK,true));space(longText,5);
-        longText.addView(text("四种模式都会读入全部词元。短输入均使用完整注意力。",13,MUTED,false),params(F,W));
-        RadioGroup modes=new RadioGroup(this);
-        modes.setOrientation(LinearLayout.VERTICAL);
-        final Engine.Mode[] choices=Engine.Mode.values();
-        for(Engine.Mode option:choices){
-            RadioButton item=new RadioButton(this);
-            item.setId(MODE_ID+option.ordinal());item.setText(option.title);
-            item.setTextSize(14);item.setTextColor(INK);item.setMinHeight(dp(40));
-            modes.addView(item,new RadioGroup.LayoutParams(F,W));
-        }
-        modes.check(MODE_ID+lfmMode.ordinal());
-        longText.addView(modes,params(F,W));
-        TextView desc=text(modeDescription(lfmMode),13,INK,false);
-        desc.setBackground(shape(PALE,12,0));pad(desc,12,9,12,9);
-        desc.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        longText.addView(desc,params(F,W));
-        modes.setOnCheckedChangeListener((g,id)->{
-            int selected=id-MODE_ID;
-            if(selected>=0&&selected<choices.length)desc.setText(modeDescription(choices[selected]));
-        });
-        longText.setVisibility(model==Engine.LFM3?View.VISIBLE:View.GONE);
-        p.addView(longText,params(F,W));
-        TextView single=text(activeHardware(),13,GREEN,false);
-        single.setVisibility(model==Engine.LFM3?View.GONE:View.VISIBLE);
-        p.addView(single,params(F,W));
-        CheckBox compatible=new CheckBox(this);
-        if(general){
-            compatible.setText("兼容模式 · 使用中央处理器");compatible.setTextSize(14);compatible.setChecked(cpu);
-            compatible.setOnCheckedChangeListener((button,on)->{
-                int id=modelsGroup.getCheckedRadioButtonId()-100;
-                if(ModelStore.supports(id,true))single.setText(Engine.plan(id,Engine.Mode.FULL,on).description());
-            });
-            p.addView(compatible,params(F,W));
-            p.addView(text("如果加速器无法载入模型，可以手动开启兼容模式。中央处理器生成回答通常会慢一些。",13,MUTED,false),params(F,W));
-        }
-        space(p,9);p.addView(text("上下文窗口",14,INK,true));
-        boolean compact=getResources().getConfiguration().screenWidthDp<360||
-                getResources().getConfiguration().fontScale>1.15f;
-        RadioGroup windows=new RadioGroup(this);windows.setOrientation(compact?LinearLayout.VERTICAL:LinearLayout.HORIZONTAL);
-        int[] lengths=general?new int[]{4096,8192,Engine.GENERAL_WINDOW}:new int[]{32768,65536};
-        for(int n:lengths){
-            RadioButton rb=new RadioButton(this);rb.setId(100000+n);rb.setText(String.format(Locale.CHINA,"%,d",n));rb.setTextSize(14);
-            rb.setMinHeight(dp(42));
-            windows.addView(rb,compact?new RadioGroup.LayoutParams(F,W):new RadioGroup.LayoutParams(0,W,1));
-        }
-        windows.check(100000+window);p.addView(windows);space(p,7);
-        p.addView(text("单次回答上限",14,INK,true));
-        RadioGroup group=new RadioGroup(this);group.setOrientation(compact?LinearLayout.VERTICAL:LinearLayout.HORIZONTAL);
-        for(int n:new int[]{512,1024,2048,4096}){
-            RadioButton item=new RadioButton(this);item.setText(String.valueOf(n));item.setId(n);item.setTextSize(12);
-            item.setMinHeight(dp(44));item.setPadding(0,0,0,0);
-            group.addView(item,compact?new RadioGroup.LayoutParams(F,W):new RadioGroup.LayoutParams(0,W,1));}
-        group.check(max);p.addView(group);
-        final GeneralOptions[] pending=new GeneralOptions[ModelStore.COUNT];
-        final int[] active={model};
-        if(general){
-            TextView remaining=text("",13,GREEN,false);
-            p.addView(remaining,params(F,W));
-            Runnable budget=()->{
-                int size=windows.getCheckedRadioButtonId()-100000;
-                int limit=group.getCheckedRadioButtonId();
-                if(size>limit&&validLimit(limit))
-                    remaining.setText(String.format(Locale.CHINA,"为回答预留 %,d 个词元后，本轮最多可输入 %,d 个词元，包含历史对话和图片。",limit,size-limit));
-            };
-            RadioButton longest=group.findViewById(4096);
-            longest.setEnabled(window>4096);
-            windows.setOnCheckedChangeListener((g,id)->{
-                int size=id-100000;
-                if(!Engine.validWindow(active[0],size))return;
-                longest.setEnabled(size>4096);
-                if(group.getCheckedRadioButtonId()>=size)group.check(1024);
-                budget.run();
-            });
-            group.setOnCheckedChangeListener((g,id)->budget.run());
-            budget.run();
-        }
-        modelsGroup.setOnCheckedChangeListener((g,id)->{
-            int choice=id-100;
-            if(!ModelStore.supports(choice,general))return;
-            if(general&&choice!=active[0]){
-                int prior=active[0],length=windows.getCheckedRadioButtonId()-100000,limit=group.getCheckedRadioButtonId();
-                if(Engine.validWindow(prior,length)&&validLimit(limit)&&limit<length)
-                    pending[prior]=new GeneralOptions(length,limit,compatible.isChecked());
-                active[0]=choice;
-                GeneralOptions options=pending[choice]!=null?pending[choice]:GeneralOptions.load(prefs,choice);
-                windows.check(100000+options.window);
-                group.check(options.max);
-                compatible.setChecked(options.cpu);
-            }
-            boolean isLfm=choice==Engine.LFM3;
-            longText.setVisibility(isLfm?View.VISIBLE:View.GONE);
-            single.setVisibility(isLfm?View.GONE:View.VISIBLE);
-            if(!isLfm)single.setText(Engine.plan(choice,Engine.Mode.FULL,compatible.isChecked()).description());
-        });
-        p.addView(text("模型会把文本拆成小段，每段叫一个词元。对话、文件和回答共用窗口。输入越长，首次读取就越慢。",13,MUTED,false));
-        space(p,9);p.addView(text("文字追问可以复用已读内容。闲置五分钟后，应用会释放推理内存。",13,MUTED,false));
-        if(general){
-            space(p,6);
-            p.addView(text(new ModelStore(this,ModelStore.PROJECTOR).ready()?
-                "图片识别组件已就绪。用 Qwen3.5-4B 发送图片时，模型只会读取本轮图片和问题。":
-                "用 Qwen3.5-4B 看图前，请导入图片识别组件。",13,MUTED,false));
-        }
-        space(p,8);p.addView(action("导入其他本地模型","导入其他本地模型",14,v->chooseExtra()),params(F,40));
-        p.addView(action("检查本机目录","检查本机目录",14,v->importExtras(true)),params(F,40));
+        SettingsPanel form=new SettingsPanel();
         ScrollView sv=new ScrollView(this);sv.setVerticalScrollBarEnabled(true);
-        sv.addView(p,new ScrollView.LayoutParams(F,W));
-        AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle(title()+"  ·  本地模型").setView(sv)
+        sv.addView(form.column,new ScrollView.LayoutParams(F,W));
+        AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle("本地模型").setView(sv)
                 .setPositiveButton("保存",null).setNegativeButton("取消",null);
         b.setNeutralButton("开源许可",(d,w)->{
             try{
@@ -691,36 +747,24 @@ public final class MainActivity extends Activity {
         dialog.setOnDismissListener(d->{if(settingsDialog==dialog)settingsDialog=null;});
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             if(busy||destroyed||!dialog.isShowing())return;
-            int answerLimit=group.getCheckedRadioButtonId();
-            int choice=modelsGroup.getCheckedRadioButtonId()-100;
-            int size=windows.getCheckedRadioButtonId()-100000;
-            int selected=modes.getCheckedRadioButtonId()-MODE_ID;
-            if(!ModelStore.supports(choice,general)||selected<0||selected>=choices.length||
-                    !Engine.validWindow(choice,size)||!validLimit(answerLimit)||general&&active[0]!=choice){
-                toast("设置未保存，请重新选择模型、模式和长度。");return;
-            }
-            if(answerLimit>=size){toast("请将回答上限调到小于上下文窗口的长度。");return;}
-            if(general&&choice!=model&&!pictures.isEmpty()){toast("请先移除草稿中的图片，再切换模型。");return;}
-            ModelStore chosen=new ModelStore(this,choice);
-            if(choice!=model&&!chosen.ready()){toast("所选模型文件已变化，请先检查本机目录。");return;}
-            Engine.Mode next=choice==Engine.LFM3?choices[selected]:lfmMode;
-            boolean nextCPU=general&&compatible.isChecked();
-            if(model!=choice||window!=size||lfmMode!=next||cpu!=nextCPU)engine.releaseIdle();
-            lfmMode=next;max=answerLimit;
-            model=choice;models=chosen;window=size;cpu=nextCPU;
-            SharedPreferences.Editor editor=prefs.edit().putInt(key("model"),model);
-            if(general){
-                pending[choice]=new GeneralOptions(window,max,cpu);
-                for(int i=0;i<pending.length;i++)if(pending[i]!=null)pending[i].write(editor,i);
-            }else editor.putInt("max",max).putInt("window",window).putString(PREF_LFM_MODE,lfmMode.name());
-            editor.apply();dialog.dismiss();show();
+            try{
+                ChatStore.Options chosen=form.value();
+                if(chosen.model!=form.modelsGroup.getCheckedRadioButtonId()-100)
+                    throw new IllegalArgumentException("请重新选择模型。");
+                if(!pictures.isEmpty()&&chosen.model!=ModelStore.QWEN4)
+                    throw new IllegalArgumentException("请先移除草稿中的图片。");
+                if(chosen.model!=model&&!new ModelStore(this,chosen.model).ready())
+                    throw new IllegalArgumentException("所选模型文件已变化，请检查本机目录。");
+                chats.saveOptions(chosen,form.pending);use(chosen);
+                dialog.dismiss();show();
+            }catch(IllegalArgumentException e){toast(e.getMessage());}
         });
     }
     void chooseExtra(){
         if(busy)return;
         if(settingsDialog!=null)settingsDialog.dismiss();
         StringBuilder list=new StringBuilder("可以一次选择多个文件。应用会按文件内容识别模型。\n");
-        for(int i=0;i<ModelStore.FILES.length;i++)if(ModelStore.supports(i,general)||general&&i==ModelStore.PROJECTOR){
+        for(int i=0;i<ModelStore.FILES.length;i++)if(ModelStore.isModel(i)||i==ModelStore.PROJECTOR){
             list.append("\n").append(ModelStore.FILES[i]);
             if(new ModelStore(this,i).ready())list.append("  ·  已就绪");
         }

@@ -47,7 +47,7 @@ python tools/runtime.py --archive llama-b13171-bin-android-arm64-snapdragon.tar.
 
 运行 `python -m unittest discover -s tests -v` 可以核对安卓联网权限、模型文件清单、文档链接和 Git 忽略规则。运行这组测试只需 Python 和 Git。
 
-`python android/build.py --test` 会编译应用并在本机执行 Java 测试，覆盖模型设置、对话模板、图片尺寸、日志过滤和代码片段定位。这一步可以单独运行，无须模型文件或调试签名。
+`python android/build.py --test` 会编译应用并在本机执行 Java 测试，覆盖七款模型的参数组合、旧版对话迁移、思考模板、Markdown 渲染、图片尺寸、日志过滤和代码片段定位。这一步可以单独运行，无须模型文件或调试签名。
 
 要验证原生算法，请在已安装 Visual Studio 桌面 C++ 开发工具的 64 位开发者命令提示符中运行以下命令。
 
@@ -56,4 +56,6 @@ native\attention\tests\test.cmd
 native\session\tests\test.cmd
 ```
 
-两组测试使用合成输入并在电脑上运行。注意力测试会分别启用和关闭融合运算，检查历史选块、因果遮罩、缓存刷新和配置错误。图像测试用模拟组件检查一至三张图片的次序、位置计数、上下文上限和非法输入。真机速度与识图结果见[实测记录](measurements.md)。
+两组测试使用合成输入并在电脑上运行。注意力测试会分别启用和关闭融合运算，检查历史选块、因果遮罩、缓存刷新和配置错误。启动参数测试会检查 408 组有效配置并拒绝 4,773 组错误配置。图像测试用模拟组件检查一至三张图片的次序、位置计数、上下文上限和非法输入。真机速度与识图结果见[实测记录](measurements.md)。
+
+如果电脑支持 OpenCL(开放计算语言, Open Computing Language, 允许应用把计算任务发给图形处理器的接口) 1.2 和半精度读取，可以在同一个开发者命令提示符中运行 `python native/attention/tests/joint_test.py`。该测试在本机显卡上执行八组注意力计算，用双精度结果核对输出。测试以模拟组件代替 Hexagon，并向其中注入数值偏差和无穷值，检查计算失败时能否及时中止。

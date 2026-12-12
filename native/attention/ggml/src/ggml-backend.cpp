@@ -1208,7 +1208,29 @@ struct ggml_backend_sched_split {
 
 #include "joint.hpp"
 #include "sparse.hpp"
+#include <atomic>
+// The per-session process serves one request at a time. Keep peak layer
+// counts per graph, so many decode steps never inflate the reported value.
+static std::atomic<int> cb_peak_layers[2]{};
+static std::atomic<bool> cb_setup_failure{false};
+extern "C" {
+GGML_API bool cb_setup_ok() {
+    return !cb_setup_failure.load();
+}
+GGML_API void cb_reset_usage() {
+    for (auto & peak : cb_peak_layers) peak.store(0);
+}
+GGML_API int cb_usage(int joint) {
+    return cb_peak_layers[joint != 0].load();
+}
+}
+static void cb_record(int joint, int layers) {
+    auto & peak = cb_peak_layers[joint];
+    int previous = peak.load();
+    while (previous < layers && !peak.compare_exchange_weak(previous, layers)) {}
+}
 struct ggml_backend_sched {
+    bool invalid_mode;
     cb_joint::Engine * joint;
     cb_sparse::Engine * sparse;
     bool is_reset; // true if the scheduler has been reset since the last graph split
@@ -2353,6 +2375,7 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
 }
 
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+    if (sched->invalid_mode) return GGML_STATUS_FAILED;
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
     if (sched->joint && !sched->joint->prepare(sched, splits)) return GGML_STATUS_FAILED;
@@ -2451,6 +2474,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     if (sched->joint && !sched->joint->finish()) return GGML_STATUS_FAILED;
     if (sched->sparse && !sched->sparse->finish()) return GGML_STATUS_FAILED;
+    if (sched->sparse) cb_record(0, sched->sparse->used_layers());
+    if (sched->joint) cb_record(1, sched->joint->used_layers());
     return GGML_STATUS_SUCCESS;
 }
 
@@ -2526,14 +2551,18 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
     sched->op_offload = op_offload;
     const char *sparse_mode=getenv("CB_SPARSE"),*sparse_decode=getenv("CB_SPARSE_DECODE_KEEP");
-    if ((sparse_mode&&strcmp(sparse_mode,"0"))||(sparse_decode&&strcmp(sparse_decode,"0")))
-        sched->sparse=new cb_sparse::Engine(sparse_mode?sparse_mode:"0");
-    if (const char * mode = getenv("CB_JOINT")) {
-        if (strcmp(mode,"0")) {
-            GGML_ASSERT(!strcmp(mode,"1") || !strcmp(mode,"2"));
-            sched->joint = new cb_joint::Engine(atoi(mode));
-        }
+    const char * joint = getenv("CB_JOINT");
+    const bool decode = sparse_decode && strcmp(sparse_decode, "0");
+    sched->invalid_mode = (joint && strcmp(joint, "0") && strcmp(joint, "1")) ||
+            (sparse_mode && strcmp(sparse_mode, "0") && strcmp(sparse_mode, "1")) ||
+            (decode && (!sparse_mode || strcmp(sparse_mode, "1") || (joint && strcmp(joint,"0"))));
+    if (!sched->invalid_mode) {
+        if (sparse_mode && !strcmp(sparse_mode,"1")) sched->sparse = new cb_sparse::Engine(sparse_mode);
+        if (joint && !strcmp(joint,"1")) sched->joint = new cb_joint::Engine(1);
+        sched->invalid_mode = (sched->joint && !sched->joint->ready()) ||
+                              (sched->sparse && sched->sparse->failed);
     }
+    if (sched->invalid_mode) cb_setup_failure.store(true);
 
     ggml_backend_sched_reset(sched);
 

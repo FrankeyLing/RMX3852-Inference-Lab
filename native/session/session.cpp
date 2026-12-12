@@ -1,4 +1,9 @@
 #include "llama.h"
+#include "policy.hpp"
+
+extern "C" bool cb_setup_ok();
+extern "C" void cb_reset_usage();
+extern "C" int cb_usage(int joint);
 #include "codeanchors.hpp"
 #include "ggml-backend.h"
 #include "mtmd-helper.h"
@@ -93,25 +98,8 @@ void logger(ggml_log_level level, const char * text, void *) {
     if (level >= GGML_LOG_LEVEL_INFO) std::fputs(text, stderr);
 }
 
-static bool accelerator(const Text & name) {
-    return name == "Vulkan0" || name == "GPUOpenCL";
-}
-static float positive_share(const Text & s) {
-    if (s.empty() || s.size() > 16 || s.find_first_not_of("0123456789.") != Text::npos)
-        throw Error{"请填写两个用英文逗号隔开的正数作为分层比例。"};
-    char * last = nullptr;
-    const float x = std::strtof(s.c_str(), &last);
-    if (!std::isfinite(x) || x <= 0 || *last)
-        throw Error{"分层比例必须是两个正数。"};
-    return x;
-}
-static ggml_backend_dev_t get_device(const Text & name) {
-    if (!accelerator(name) && name != "HTP0") throw Error{"不支持指定的计算设备。"};
+static ggml_backend_dev_t get_device(const Text &name) {
     auto dev = ggml_backend_dev_by_name(name.c_str());
-    if (!dev && name == "Vulkan0") {
-        ggml_backend_load("libggml-vulkan.so");
-        dev = ggml_backend_dev_by_name(name.c_str());
-    }
     if (!dev) throw Error{"未找到计算设备 " + name + "。"};
     ggml_backend_dev_props props{};
     ggml_backend_dev_get_props(dev, &props);
@@ -120,38 +108,13 @@ static ggml_backend_dev_t get_device(const Text & name) {
                  int(props.caps.async), int(props.caps.events));
     return dev;
 }
-static void set_devices(const Text & names, ggml_backend_dev_t * devices, std::vector<float> & split) {
-    const auto sep = names.find('+');
-    if (sep == Text::npos) {
-        devices[0] = get_device(names);
-        return;
-    }
-    const auto a = names.substr(0, sep);
-    const auto b = names.substr(sep + 1);
-    if (!((a == "HTP0" && accelerator(b)) || (b == "HTP0" && accelerator(a))))
-        throw Error{"请指定一个图形处理器和一个神经网络处理器。"};
-    const char * ratio = std::getenv("CB_SPLIT");
-    if (!ratio || !*ratio) throw Error{"双设备推理需要设置分层比例。"};
-    const Text s(ratio);
-    const auto comma = s.find(',');
-    if (comma == Text::npos || llama_max_devices() < 2) throw Error{"双设备分层参数无效。"};
-    // The b13171 loader copies llama_max_devices() entries even for a two-device split.
-    split.assign(llama_max_devices(), 0.0f);
-    split[0] = positive_share(s.substr(0, comma));
-    split[1] = positive_share(s.substr(comma + 1));
-    devices[0] = get_device(a);
-    devices[1] = get_device(b);
-    if (devices[0] == devices[1]) throw Error{"两个设备指向同一后端。"};
-    std::fprintf(stderr, "session layer split %s=%.7g %s=%.7g\n",
-                 a.c_str(), split[0], b.c_str(), split[1]);
-}
 static void allocation_report(const llama_context * ctx, const llama_model * model,
-                              ggml_backend_dev_t * devices, bool dual) {
+                              ggml_backend_dev_t requested) {
     const int ndev = llama_model_n_devices(model);
-    if (dual && ndev != 2) throw Error{"模型没有同时使用指定的两个设备。"};
+    if (requested && ndev != 1) throw Error{"实际加速设备数量异常。"};
     for (int i = 0; i < ndev; ++i) {
         const auto dev = llama_model_get_device(model, i);
-        if (dual && dev != devices[i]) throw Error{"模型使用的设备顺序与配置不符。"};
+        if (requested && dev != requested) throw Error{"模型使用的设备顺序与配置不符。"};
         std::fprintf(stderr, "session model device[%d]=%s\n", i, ggml_backend_dev_name(dev));
     }
     // Buffer names distinguish e.g. HTP0-HOST from actual HTP model allocations.
@@ -213,10 +176,12 @@ struct Session {
     int vocab_size = 0;
     Text ready;
     bool logits_valid = false;
-    llama_token skip_open = LLAMA_TOKEN_NULL;
-    llama_token skip_close = LLAMA_TOKEN_NULL;
+    const cb_policy::Config &config;
+    llama_token opening = LLAMA_TOKEN_NULL, closing = LLAMA_TOKEN_NULL;
+    std::vector<bool> reserved;
+    Tokens transition;
 
-    explicit Session(char ** argv) {
+    explicit Session(char **argv, const cb_policy::Config &options) : config(options) {
         const auto start = Clock::now();
         const Text device(argv[2]);
         const bool cpu = device == "CPU" || device == "none";
@@ -229,15 +194,14 @@ struct Session {
         if (const char *images = std::getenv("CB_IMAGES"); images && *images) {
             vision = std::make_unique<Vision>(images);
         }
-        std::vector<float> split;
-        if (!cpu) set_devices(device, devices, split);
+        if (!cpu) devices[0] = get_device(device);
         std::fprintf(stderr, "session device=%s threads=%d ctx=%d batch=%d ubatch=%d cache=%s\n",
                      device.c_str(), threads, capacity, step, ubatch, type.c_str());
         std::fprintf(stderr, "hardware %s\n", llama_print_system_info());
         auto mp = llama_model_default_params();
         mp.devices = devices;
         mp.split_mode = LLAMA_SPLIT_MODE_LAYER;
-        mp.tensor_split = split.empty() ? nullptr : split.data();
+        mp.tensor_split = nullptr;
         mp.n_gpu_layers = cpu ? 0 : 99;
         if (const char *layers = std::getenv("CB_ACCEL_LAYERS"); !cpu && layers) {
             if (!*layers || std::strspn(layers, "0123456789") != std::strlen(layers))
@@ -255,17 +219,33 @@ struct Session {
         if (!model) throw Error{"无法载入模型，请检查模型文件和可用内存。"};
         vocab = llama_model_get_vocab(model.get());
         if (!vocab || (vocab_size = llama_vocab_n_tokens(vocab)) <= 0) throw Error{"模型词表不可用。"};
-        const char * direct = std::getenv("CB_NO_THINK");
-        if (direct && std::strcmp(direct, "1") == 0) {
-            // Suppress only exact vocabulary entries. No template edits, string replacement,
-            // or filtering of ordinary words such as "think" in source code.
-            for (int id = 0; id < vocab_size; ++id) {
-                const char * s = llama_vocab_get_text(vocab, id);
-                if (!s || *s != '<') continue;
-                if (std::strcmp(s, "<think>") == 0) skip_open = id;
-                if (std::strcmp(s, "</think>") == 0) skip_close = id;
-            }
-            std::fprintf(stderr, "session CB_NO_THINK=1 excluded token ids %d %d\n", skip_open, skip_close);
+        // Match atomic vocabulary controls only, never substrings of ordinary text or code.
+        const Text open = config.model == 5 ? "<|channel>" : "<" + config.tag() + ">";
+        const Text close = config.model == 5 ? "<channel|>" : "</" + config.tag() + ">";
+        reserved.resize(vocab_size);
+        for (int id = 0; id < vocab_size; ++id) {
+            const char *token = llama_vocab_get_text(vocab,id);
+            if (!token || *token != '<') continue;
+            const Text value(token);
+            if (value == open) opening = id;
+            if (value == close) closing = id;
+            reserved[id] = value == open || value == close ||
+                    (config.model == 5 && value == "<|think|>") ||
+                    (config.model == 6 && (value == "<ifm|think>" || value == "</ifm|think>" ||
+                    value == "<ifm|think_fast>" || value == "</ifm|think_fast>" ||
+                    value == "<ifm|think_faster>" || value == "</ifm|think_faster>"));
+        }
+        if (opening == LLAMA_TOKEN_NULL || closing == LLAMA_TOKEN_NULL)
+            throw Error{"词表缺少所选模式的思考标记。"};
+        if (config.budget) {
+            const Text delimiter = config.transition();
+            transition.resize(delimiter.size()+2);
+            const int n=llama_tokenize(vocab,delimiter.data(),int(delimiter.size()),transition.data(),
+                                       int(transition.size()),false,true);
+            if (n<=0 || n>int(config.budget)) throw Error{"无法编码思考结束标记。"};
+            transition.resize(n);
+            if (std::count(transition.begin(),transition.end(),closing)!=1)
+                throw Error{"思考结束标记与模型词表不符。"};
         }
         const int trained = llama_model_n_ctx_train(model.get());
         if (trained > 0 && capacity > trained) throw Error{"设置的上下文窗口超出了模型支持的长度。"};
@@ -285,7 +265,7 @@ struct Session {
         if (safe_host()) cp.op_offload = false;
         ctx.reset(llama_init_from_model(model.get(), cp));
         if (!ctx) throw Error{"无法分配模型上下文，请调小窗口后重试。"};
-        allocation_report(ctx.get(), model.get(), devices, !split.empty());
+        allocation_report(ctx.get(), model.get(), devices[0]);
         mem = llama_get_memory(ctx.get());
         batch.reset(llama_batch_ext_init(ctx.get()));
         if (!mem || !batch) throw Error{"无法创建推理缓存。"};
@@ -294,9 +274,12 @@ struct Session {
         if (capacity <= 0 || step <= 0) throw Error{"模型上下文参数无效。"};
         cache.reserve(capacity);
         if (vision) vision->initialize(model.get(), threads);
+        if (!cb_setup_ok()) throw Error{"无法初始化所选注意力模式，请检查图形驱动或使用单设备。"};
         ready = "{\"ctx\":" + to_string(capacity) + ",\"batch\":" + to_string(step) +
                 ",\"ubatch\":" + to_string(llama_n_ubatch(ctx.get())) + ",\"device\":\"" + device +
                 "\",\"cache\":\"" + type + "\",\"load_ms\":" + to_string(ms(start));
+        ready += ",\"model\":" + to_string(config.model) + ",\"mode\":\"" + config.mode +
+                 "\",\"thinking_budget\":" + to_string(config.budget) + ",\"effort\":\"" + config.effort + "\"";
         if (vision) ready += ",\"images\":" + to_string(vision->pictures.size()) +
                               ",\"vision_load_ms\":" + to_string(vision->load_ms);
         ready += "}";
@@ -372,13 +355,13 @@ struct Session {
         logits_valid = output;
     }
 
-    llama_token next() {
+    llama_token next(bool thinking, bool allow_open) {
         // get_logits_ith synchronizes the asynchronous device work.
         const float * scores = llama_get_logits_ith(ctx.get(), -1);
         if (!scores) throw Error{"推理未返回候选词。"};
         int best = -1;
         for (int i = 0; i < vocab_size; ++i) {
-            if (i == skip_open || i == skip_close) continue;
+            if (reserved[i] && !(allow_open && i == opening) && !(thinking && i == closing)) continue;
             if (std::isnan(scores[i])) throw Error{"计算设备返回了无效的数值。"};
             if (best < 0 || scores[i] > scores[best]) best = i;
         }
@@ -398,6 +381,8 @@ struct Session {
     }
 
     void answer(const Text & prompt, uint32_t limit) {
+        if (!config.accepts(prompt,limit)) throw Reject{"消息模板或输出上限与思考设置不匹配。"};
+        cb_reset_usage();
         const auto start = Clock::now();
         if (vision) {
             if (!cache.empty() || vision->positions) {
@@ -445,31 +430,64 @@ struct Session {
         Time last_token{};
         uint32_t generated = 0;
         size_t output_size = 0;
-        while (generated < limit) {
-            const llama_token id = next();
-            if (llama_vocab_is_eog(vocab, id)) break;
-            const char *marker = llama_vocab_get_text(vocab, id);
-            if (marker && (!std::strcmp(marker, "<turn|>") || !std::strcmp(marker, "<|ifm|im_end|>") ||
-                           !std::strcmp(marker, "<|ifm|endoftext|>"))) break;
-            const Text part = piece(id);
-            if (part.empty()) {
-                const Text control = piece(id, true);
-                if (control == "<|im_end|>" || control == "<|im_start|>" || control == "</s>") break;
+        // Gemma generates the thought channel itself and may answer directly.
+        bool allow_open = config.model == 5 && config.budget;
+        bool thinking = config.budget && !allow_open;
+        bool forced = false;
+        uint32_t thought = 0;
+        Text header;
+        const uint32_t answer_limit=limit-config.budget;
+        while (generated-thought < answer_limit) {
+            llama_token id = next(thinking, allow_open);
+            if (allow_open) {
+                allow_open = false;
+                if (id == opening) {
+                    thinking = true;
+                    header = "thought\n";
+                }
             }
+            const char *marker = llama_vocab_get_text(vocab, id);
+            const bool stop = llama_vocab_is_eog(vocab,id) || (marker &&
+                    (!std::strcmp(marker, "<turn|>") || !std::strcmp(marker,"<|ifm|im_end|>") ||
+                     !std::strcmp(marker, "<|ifm|endoftext|>") || !std::strcmp(marker,"<|im_end|>") ||
+                     !std::strcmp(marker, "<|im_start|>") || !std::strcmp(marker,"</s>")));
+            if (!thinking && stop) break;
             last_token = Clock::now();
             if (!generated) first_token = last_token;
+            if (thinking && (id==closing || stop || thought+transition.size()>=config.budget)) {
+                forced = id!=closing;
+                thinking = false;
+                pending.clear();
+                header.clear();
+                // A forced close must include the surrounding newlines used by this model.
+                // Only count tokens that are actually written to the model cache.
+                const uint32_t n=forced ? uint32_t(transition.size()) : 1;
+                decode(forced ? transition.data() : &closing, int(n), true);
+                thought+=n;
+                generated+=n;
+                continue;
+            }
             ++generated;
-            pending += part;
-            Text text = extract_text(pending, generated == limit);
+            if (thinking) ++thought;
+            if (id != opening) pending += piece(id);
+            if (!header.empty()) {
+                const size_t n = std::min(header.size(),pending.size());
+                if (pending.compare(0,n,header,0,n) == 0) {
+                    pending.erase(0,n);
+                    header.erase(0,n);
+                } else {
+                    header.clear();
+                }
+            }
+            Text text = extract_text(pending, generated-thought == answer_limit);
             if (!text.empty()) {
                 output_size += text.size();
                 if (output_size > 16 * 1024 * 1024) throw Error{"输出过长，已停止生成。"};
-                frame('T', text);
-                if (first_text == Time{}) first_text = Clock::now();
+                frame(thinking ? 'H' : 'T', text);
+                if (!thinking && first_text == Time{} && text.find_first_not_of(" \r\n\t") != Text::npos)
+                    first_text = Clock::now();
             }
-            // Only materialize tokens for which we need another prediction.
-            // The next prompt will supply its own end-of-turn marker.
-            if (generated < limit) decode(&id, 1, true);
+            if (generated-thought < answer_limit) decode(&id, 1, true);
         }
         if (first_text == Time{}) throw Error{"模型没有返回可显示的文本。"};
         const double duration = ms(first_token, last_token);
@@ -482,8 +500,11 @@ struct Session {
             "\"total_ms\":%.3f,\"tps\":%.3f,\"limit\":%u",
             count, reused, count - reused, generated,
             ms(start, first_text), ms(start, first_token), ms(pre_start, pre_end), ms(start, end),
-            rate, unsigned(generated == limit));
+            rate, unsigned(generated-thought == answer_limit));
         Text report(summary);
+        report += ",\"thinking_tokens\":" + to_string(thought) + ",\"thinking_truncated\":" + to_string(forced) +
+                  ",\"answer_tokens\":" + to_string(generated-thought) + ",\"sparse_layers\":" + to_string(cb_usage(0)) +
+                  ",\"joint_layers\":" + to_string(cb_usage(1));
         if (vision) report += ",\"images\":" + to_string(vision->pictures.size()) +
                 ",\"image_tokens\":" + to_string(vision->image_tokens) +
                 ",\"positions\":" + to_string(vision->positions) +
@@ -523,17 +544,34 @@ int main(int argc, char ** argv) {
     if (wire < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 2;
     try {
         if (argc != 8) throw Error{"启动参数不完整。"};
+        const auto config = cb_policy::parse(argv,cb_policy::collect(environ));
+        struct stat info{};
+        if (stat(argv[1], &info) || !S_ISREG(info.st_mode) || info.st_size != cb_policy::models[config.model].size)
+            throw Error{"模型大小与选择的模型不符。"};
+        if (config.images) {
+            if (stat(std::getenv("CB_MMPROJ"),&info) || !S_ISREG(info.st_mode) || info.st_size!=672423616)
+                throw Error{"视觉投影文件大小无效。"};
+            if (Text(argv[2])=="HTP0") {
+                for (const char *name : {"GGML_HEXAGON_NHMX","GGML_HEXAGON_FA_SELECT","GGML_HEXAGON_MM_SELECT"}) {
+                    const char *value=std::getenv(name);
+                    if (!value || std::strcmp(value,!std::strcmp(name,"GGML_HEXAGON_NHMX") ? "0" : "1"))
+                        throw Error{"图片推理的计算参数不匹配。"};
+                }
+            }
+        }
         if (safe_host() && setenv("GGML_HEXAGON_HOSTBUF", "0", 1))
             throw Error{"无法设置主机兼容模式。"};
         llama_log_set(logger, nullptr);
         ggml_log_set(logger, nullptr);
         llama_backend_init();
         try {
-            Session session(argv);
+            Session session(argv,config);
             session.loop();
         } catch (const Closed &) {}
         llama_backend_free();
         return 0;
+    } catch (const cb_policy::Invalid & e) {
+        try { frame('E', e.message); } catch (...) {}
     } catch (const Error & e) {
         try { frame('E', e.message); } catch (...) {}
     } catch (...) {

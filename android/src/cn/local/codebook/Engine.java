@@ -9,15 +9,13 @@ import java.util.*;
 import java.util.regex.Pattern;
 
 public final class Engine {
-    // The native sparse path only understands the six global layers of this model.
     static final int LFM3=1;
     static final int JOINT_MIN=31488;
     private static final int SPARSE_KEEP=3584;
-    private static final int SPARSE_MIN=3072, SPARSE_MAX=32768;
+    private static final int SHORT_KEEP=1536, OTHER_JOINT_MIN=2048;
     private static final int SPARSE_DECODE_KEEP=4096;
     private static final int SPARSE_DECODE_REFRESH=32;
     private static final int SPARSE_BATCH=512, SPARSE_UBATCH=512;
-    private static final int BLOCK=256;
     private static final String ON="1", OFF="0";
     static final int GENERAL_WINDOW=16384;
     static final int QWEN9_LAYERS=14, GEMMA_LAYERS=21, HORIZON_LAYERS=14;
@@ -38,8 +36,7 @@ public final class Engine {
         }
     }
     static Plan plan(int model,Mode mode,boolean cpu){
-        if(!ModelStore.isModel(model)||mode==null||model!=LFM3&&mode!=Mode.FULL||
-                cpu&&!ModelStore.general(model))throw new IllegalArgumentException("此模型不支持所选计算方式。");
+        if(!ModelStore.isModel(model)||mode==null||cpu&&(!ModelStore.general(model)||mode!=Mode.FULL))throw new IllegalArgumentException("此模型不支持所选计算方式。");
         if(cpu)return new Plan(128,64,4,0,false,true);
         switch(model){
             case ModelStore.QWEN4: return new Plan(512,256,5,0,false,false);
@@ -52,9 +49,16 @@ public final class Engine {
             default: throw new IllegalArgumentException("模型配置不存在。");
         }
     }
-    static boolean validWindow(int model,int ctx){
-        return ModelStore.isModel(model)&&(ModelStore.general(model)?ctx==GENERAL_WINDOW||ctx==8192||ctx==4096:ctx==32768||ctx==65536);
+    static int[] windows(int model){
+        if(!ModelStore.isModel(model))throw new IllegalArgumentException("模型无效。");
+        return ModelStore.general(model)?new int[]{4096,8192,16384}:new int[]{4096,8192,16384,32768,65536};
     }
+    static boolean validWindow(int model,int ctx){
+        if(!ModelStore.isModel(model))return false;
+        for(int window:windows(model))if(ctx==window)return true;
+        return false;
+    }
+    static boolean supportsThinking(int model){return ModelStore.isModel(model);}
     enum Mode {
         QUICK("长文速读",true,false),
         QUICK_JOINT("速读与双设备",true,true),
@@ -66,64 +70,101 @@ public final class Engine {
         Mode(String title,boolean sparse,boolean joint){
             this.title=title;this.sparse=sparse;this.joint=joint;
         }
-        boolean sparseDecode(){return sparse&&!joint;}
-    }
-    // Clear inherited flags as well as setting each active path. A sparse decoder
-    // and a joint decoder cannot own the same attention graph.
-    static void configure(Map<String,String> env,int model,Mode mode) throws IOException {
-        if(!ModelStore.isModel(model)||mode==null)
-            throw new IOException("模型或计算模式无效，请重新选择。");
-        if(model!=LFM3&&mode!=Mode.FULL)
-            throw new IOException("当前模型不支持所选的长文模式。");
-        for(String name:new String[]{"CB_SPARSE","CB_SPARSE_KEEP","CB_SPARSE_DECODE_KEEP",
-                "CB_SPARSE_DECODE_REFRESH","CB_SPARSE_FUSE","CB_CODE_ANCHORS","CB_DECODE_ANCHORS",
-                "CB_JOINT","CB_JOINT_MIN","CB_JOINT_VERIFY","CB_ACCEL_LAYERS","CB_SAFE_HOST",
-                "CB_MMPROJ","CB_IMAGES","CB_VISION_DEVICE","CB_IMAGE_TOKENS","CB_IMAGE_MIN_TOKENS",
-                "GGML_HEXAGON_GDN_SELECT","GGML_HEXAGON_SSM_SELECT"})env.remove(name);
-        if(ModelStore.general(model)){
-            env.put("CB_SPARSE",OFF);env.put("CB_JOINT",OFF);
-        }
-        if(model!=LFM3)return;
-        if(mode.sparse&&(SPARSE_KEEP<SPARSE_MIN||SPARSE_KEEP>SPARSE_MAX||SPARSE_KEEP%BLOCK!=0||
-                SPARSE_BATCH<=0||SPARSE_UBATCH>SPARSE_BATCH||SPARSE_UBATCH%BLOCK!=0||
-                SPARSE_UBATCH<BLOCK||SPARSE_UBATCH>512))
-            throw new IOException("长文速读的读取参数无效，请改用完整注意力。");
-        if(mode.sparseDecode()&&(SPARSE_DECODE_KEEP<SPARSE_MIN||SPARSE_DECODE_KEEP>SPARSE_MAX||
-                SPARSE_DECODE_KEEP%BLOCK!=0||SPARSE_DECODE_REFRESH<1||SPARSE_DECODE_REFRESH>128))
-            throw new IOException("长文速读的生成参数无效，请改用完整注意力。");
-        if(mode.joint&&(JOINT_MIN<4096||JOINT_MIN>65536))
-            throw new IOException("双设备启用长度无效，请选择单设备模式。");
-        env.put("CB_SPARSE",mode.sparse?ON:OFF);
-        if(mode.sparse)env.put("CB_SPARSE_KEEP",Integer.toString(SPARSE_KEEP));
-        env.put("CB_SPARSE_DECODE_KEEP",mode.sparseDecode()?Integer.toString(SPARSE_DECODE_KEEP):OFF);
-        if(mode.sparseDecode())env.put("CB_SPARSE_DECODE_REFRESH",Integer.toString(SPARSE_DECODE_REFRESH));
-        env.put("CB_SPARSE_FUSE",mode.sparseDecode()?ON:OFF);
-        env.put("CB_CODE_ANCHORS",mode.sparseDecode()?ON:OFF);
-        env.put("CB_JOINT",mode.joint?ON:OFF);
-        if(mode.joint)env.put("CB_JOINT_MIN",Integer.toString(JOINT_MIN));
     }
 
-    static void parameters(Map<String,String> env,int model,Mode mode,Plan plan,File projector,List<File> images) throws IOException{
-        configure(env,model,mode);
+    static final class Session {
+        final int model,ctx,maximum,budget,total;
+        final Mode mode;
+        final String effort;
+        final Plan plan;
+        Session(int model,int ctx,Mode mode,boolean cpu,int maximum,int budget,String effort){
+            if(!validWindow(model,ctx))throw new IllegalArgumentException("模型或上下文窗口无效。");
+            total=ChatStore.totalOutput(maximum,budget);
+            if(total>=ctx)
+                throw new IllegalArgumentException("思考和正文的总上限必须小于上下文窗口。");
+            if(budget==0){
+                if(!"off".equals(effort))throw new IllegalArgumentException("关闭思考模式后必须停用思考强度。");
+            }else{
+                if(!supportsThinking(model))throw new IllegalArgumentException("此模型不支持思考模式。");
+                boolean nativeLevel="low".equals(effort)||"medium".equals(effort)||"high".equals(effort);
+                if(model==ModelStore.HORIZON?!nativeLevel:!"on".equals(effort))
+                    throw new IllegalArgumentException("所选模型不支持当前的思考强度。");
+            }
+            this.plan=plan(model,mode,cpu);
+            this.model=model;this.ctx=ctx;this.mode=mode;this.maximum=maximum;
+            this.budget=budget;this.effort=effort;
+        }
+        void writeRequest(DataOutputStream input,byte[] prompt) throws IOException{
+            input.writeInt(prompt.length);
+            input.writeInt(total);
+            input.write(prompt);
+            input.flush();
+        }
+        String key(File file){
+            return file.getAbsolutePath()+"#"+model+"#"+ctx+"#"+mode.name()+"#"+plan.device()+"#"+
+                plan.batch+"/"+plan.ubatch+"#"+plan.threads+"#"+plan.layers+"#"+plan.host+"#"+budget+"#"+effort;
+        }
+        void checkReady(int loaded,Object selected,int thinking,Object effort) throws IOException{
+            if(loaded!=model||!mode.name().equals(selected)||thinking!=budget||!this.effort.equals(effort))
+                throw new IOException("引擎返回的模型、注意力模式或思考设置与请求不一致。");
+        }
+        void checkCounters(int generated,int thought,int truncated,int answer,int sparse,int joint) throws IOException{
+            if(generated<1||generated>total||thought<0||thought>budget||answer<1||answer>maximum||
+                    generated!=thought+answer||truncated<0||truncated>1||budget==0&&truncated!=0||
+                    sparse<0||joint<0||!mode.sparse&&sparse!=0||!mode.joint&&joint!=0)
+                throw new IOException("引擎报告的生成数量或注意力模式与设置不一致。");
+        }
+    }
+
+    static void parameters(Map<String,String> env,Session cfg,File projector,List<File> images) throws IOException{
+        if(cfg==null||images==null)throw new IOException("模型设置或图片列表无效。");
+        int model=cfg.model,ctx=cfg.ctx;
+        Plan plan=cfg.plan;
+        Mode mode=cfg.mode;
+        for(String name:new ArrayList<>(env.keySet()))
+            if(name.startsWith("CB_")||name.startsWith("GGML_HEXAGON_"))env.remove(name);
+        env.put("CB_MODEL_ID",Integer.toString(model));
+        env.put("CB_CONTEXT",Integer.toString(ctx));
+        env.put("CB_MODE",mode.name());
+        env.put("CB_NO_THINK",cfg.budget==0?ON:OFF);
+        env.put("CB_THINK_BUDGET",Integer.toString(cfg.budget));
+        env.put("CB_EFFORT",cfg.effort);
+        boolean longLfm=model==LFM3&&ctx>=8192;
+        boolean decode=longLfm&&mode==Mode.QUICK;
+        env.put("CB_SPARSE",mode.sparse?ON:OFF);
+        env.put("CB_JOINT",mode.joint?ON:OFF);
+        env.put("CB_SPARSE_DECODE_KEEP",decode?Integer.toString(SPARSE_DECODE_KEEP):OFF);
+        env.put("CB_SPARSE_FUSE",decode?ON:OFF);
+        env.put("CB_CODE_ANCHORS",decode?ON:OFF);
+        if(mode.sparse)env.put("CB_SPARSE_KEEP",Integer.toString(longLfm?SPARSE_KEEP:SHORT_KEEP));
+        if(mode.joint)env.put("CB_JOINT_VERIFY",OFF);
+        if(mode.joint)env.put("CB_JOINT_MIN",Integer.toString(model==LFM3?Math.min(JOINT_MIN,ctx/2):OTHER_JOINT_MIN));
+        if(decode)env.put("CB_SPARSE_DECODE_REFRESH",Integer.toString(SPARSE_DECODE_REFRESH));
         if(plan.host)env.put("CB_SAFE_HOST",ON);
         if(plan.layers>0)env.put("CB_ACCEL_LAYERS",Integer.toString(plan.layers));
+        env.put("GGML_HEXAGON_MM_SELECT","3");
+        env.put("GGML_HEXAGON_FA_SELECT",model==0?"3":"4");
+        env.put("GGML_HEXAGON_OPLOWER",OFF);
+        if(model!=0)env.put("GGML_HEXAGON_OPPOLL",ON);
         if(ModelStore.qwen(model)&&!plan.cpu){
             env.put("GGML_HEXAGON_GDN_SELECT",ON);
             env.put("GGML_HEXAGON_SSM_SELECT",ON);
         }
-        env.remove("GGML_HEXAGON_NHMX");
         if(images.isEmpty()){
             if(projector!=null)throw new IOException("纯文字提问不加载图片识别组件。");
             return;
         }
         if(model!=ModelStore.QWEN4||images.size()>3)
             throw new IOException("请使用 Qwen3.5-4B 并选择一至三张图片。");
-        if(projector==null||!projector.isFile()||!projector.canRead()||projector.length()!=ModelStore.SIZES[ModelStore.PROJECTOR])
+        if(projector==null||!projector.isFile()||!projector.isAbsolute()||!projector.canRead()||
+                !ModelStore.FILES[ModelStore.PROJECTOR].equals(projector.getName())||
+                projector.length()!=ModelStore.SIZES[ModelStore.PROJECTOR])
             throw new IOException("请先导入图片识别组件。");
         StringJoiner paths=new StringJoiner(":");
         for(File image:images){
             if(image==null||!image.isAbsolute()||image.getPath().contains(":")||!image.isFile()||
-                    !image.canRead()||image.length()==0)throw new IOException("本次图片已失效，请重新选择。");
+                    !image.canRead()||image.length()<8||image.length()>16777216L)
+                throw new IOException("本次图片已失效，请重新选择。");
             paths.add(image.getAbsolutePath());
         }
         // Preserve small visual features in the language layers. The same
@@ -143,7 +184,30 @@ public final class Engine {
 
     public interface Listener {
         void onText(String fullText);
+        void onThinking(String fullReasoning);
         void onProgress(String text);
+    }
+    static final class ThoughtStream {
+        private static final int UPDATE_MS=100;
+        private final Listener listener;
+        private final StringBuilder content=new StringBuilder();
+        private int sent;
+        private long lastUpdate;
+        ThoughtStream(Listener listener){this.listener=listener;}
+        void append(String data,long now){
+            content.append(data);
+            if(sent==0||now-lastUpdate>=UPDATE_MS){
+                flush();
+                lastUpdate=now;
+            }
+        }
+        void flush(){
+            if(sent==content.length())return;
+            listener.onThinking(content.toString());
+            sent=content.length();
+        }
+        int length(){return content.length();}
+        String result(){return content.toString().trim();}
     }
     private final File lib,cache;
     private volatile Process process;
@@ -151,7 +215,7 @@ public final class Engine {
     private DataInputStream output;
     private volatile boolean cancelled;
     private volatile String identity="";
-    private String stats="";
+    private String stats="",thinking="";
     private final Object lock=new Object();
     private volatile boolean running;
     private volatile int revision=0;
@@ -162,6 +226,7 @@ public final class Engine {
         this.cache=c.getCacheDir();
     }
     String stats(){return stats;}
+    String thinking(){return thinking;}
     boolean loaded(){Process p=process;return p!=null && p.isAlive() && !identity.isEmpty();}
     private void terminate(){
         Process p=process;process=null;identity="";
@@ -176,48 +241,70 @@ public final class Engine {
     void releaseIdle(){
         synchronized(lock){if(!running){revision++;terminate();}}
     }
-    private static String clean(int model,String s) {
-        if(!ModelStore.general(model))
-            return s.replace("<|im_start|>","<\u200b|im_start|>").replace("<|im_end|>","<\u200b|im_end|>")
-                    .replace("<|endoftext|>","<\u200b|endoftext|>").replace("<|startoftext|>","<\u200b|startoftext|>");
-        return s.replace("<|","<\u200b|").replace("<turn|>","<\u200bturn|>")
-                .replace("<ifm|","<\u200bifm|").replace("</ifm|","</\u200bifm|")
-                .replace("<bos>","<\u200bbos>").replace("<eos>","<\u200beos>");
+    private static final Pattern CONTROL=Pattern.compile(
+        "<(?:(?:/)?(?:s|bos|eos|think)|\\|[^<>\\r\\n]{1,120}|/?ifm\\|[^<>\\r\\n]{1,96}|(?:channel|turn|tool_call|tool_response)\\|)>");
+    private static String clean(String text){
+        java.util.regex.Matcher matcher=CONTROL.matcher(text);
+        StringBuilder result=new StringBuilder(text.length());
+        int after=0;
+        while(matcher.find()){
+            result.append(text,after,matcher.start()).append("<\u200b").append(text,matcher.start()+1,matcher.end());
+            after=matcher.end();
+        }
+        return result.append(text,after,text.length()).toString();
     }
-    static byte[] prompt(int model,List<String[]> turns,String q,boolean visual) throws IOException {
-        if(!ModelStore.isModel(model)||visual&&model!=ModelStore.QWEN4)throw new IOException("模型和问题类型不匹配。");
-        if(q.trim().isEmpty()||q.length()>2000000)throw new IOException("问题为空或输入过长。");
-        // Native vision wraps only the current question. No role labels, image tags or prior turns here.
+
+    static byte[] prompt(Session cfg,List<String[]> turns,String q,boolean visual) throws IOException {
+        int model=cfg.model;
+        if(visual&&model!=ModelStore.QWEN4)throw new IOException("此模型不支持图片。");
+        if(q==null||q.trim().isEmpty()||q.length()>2000000||q.indexOf('\0')>=0)
+            throw new IOException("问题为空、过长或包含空字符。");
+        // In vision mode the native tokenizer treats the question as literal text.
         if(visual)return q.getBytes(StandardCharsets.UTF_8);
+        boolean enabled=cfg.budget>0;
         String head=model==LFM3?"<|startoftext|>":model==0?"<s>":"";
-        String u="<|im_start|>user\n",end="<|im_end|>\n";
-        String a="<|im_start|>assistant\n"+(model==LFM3?"<think></think>":"<think>\n\n</think>\n\n");
+        String user="<|im_start|>user\n",end="<|im_end|>\n";
+        String assistant="<|im_start|>assistant\n";
+        String previous=assistant+(model==LFM3?"<think></think>":"<think>\n\n</think>\n\n");
+        String current=enabled?assistant+(model==LFM3?"<think>":"<think>\n"):previous;
+        // All earlier turns precede the last query in the embedded Qwen templates.
+        if(ModelStore.qwen(model))previous=assistant;
         if(model==ModelStore.GEMMA){
-            head="<bos>";u="<|turn>user\n";end="<turn|>\n";a="<|turn>model\n";
+            head=enabled?"<bos><|turn>system\n<|think|>\n<turn|>\n":"<bos>";
+            user="<|turn>user\n";end="<turn|>\n";current=previous="<|turn>model\n";
         }else if(model==ModelStore.HORIZON){
-            head="<|ifm|begin_of_text|>";u="<|ifm|im_start|>user\n";end="<|ifm|im_end|>";
-            a="<|ifm|im_start|>assistant\n<ifm|think>\n</ifm|think>\n";
+            head="<|ifm|begin_of_text|>";user="<|ifm|im_start|>user\n";end="<|ifm|im_end|>";
+            assistant="<|ifm|im_start|>assistant\n";
+            previous=assistant+"<ifm|think>\n</ifm|think>\n";
+            String tag="low".equals(cfg.effort)?"think_faster":"medium".equals(cfg.effort)?"think_fast":"think";
+            current=enabled?assistant+"<ifm|"+tag+">\n":previous;
         }
         StringBuilder text=new StringBuilder(head);
-        for(String[] t:turns){
-            text.append(u).append(clean(model,t[0])).append(end).append(a).append(clean(model,t[1])).append(end);
+        for(String[] pair:turns){
+            if(pair==null||pair.length!=2||pair[0]==null||pair[1]==null||
+                    pair[0].indexOf('\0')>=0||pair[1].indexOf('\0')>=0)
+                throw new IOException("对话记录不完整。");
+            text.append(user).append(clean(pair[0])).append(end).append(previous).append(clean(pair[1])).append(end);
             if(text.length()>2000000)throw new IOException("对话超长，请点右上角加号新建对话。");
         }
-        text.append(u).append(clean(model,q)).append(end).append(a);
+        text.append(user).append(clean(q)).append(end).append(current);
         return text.toString().getBytes(StandardCharsets.UTF_8);
     }
     // Only permit diagnostic counters and fixed hardware identifiers. Never echo
     // native text, token positions, per-block routing decisions or generated code.
     private static final Pattern METRICS=Pattern.compile(
-        "(?:sparse (?:prefill|decode|anchor_summary|configured|decode configured)|code anchor|joint(?: scheduled| active)?|"+
+        "(?:sparse (?:prefill|decode|anchor_summary|configured|decode configured|reserve phase=(?:prefill|decode))|"+
+        "code anchor|joint(?: scheduled| active| inactive| reference)?|"+
         "session allocation|vision (?:loading device=(?:CPU|HTP0|GPUOpenCL)|ready|prompt|evaluated))"+
         "(?: (?:step|queries|selected_queries_total|valid|padded|keep|layers|dense|rank_ms|copy_ms|fa_ms|prefix_ms|"+
         "rebuilds|appends|used_per_layer|extra_blocks_total|mode|approximate|block|prefix|recent|dynamic|min_query|"+
         "refresh|fuse|fused_ms|fences|count|ms|min|verify|real|resets|updates|kv_ms|attention_ms|submit_ms|verify_ms|gpu_vs_htp_max_relative_l2|"+
+        "model|context|used|skipped_cpu|skipped_window|shared|cache_bytes|htp_max_relative_l2|"+
+        "prefill|decode_layers|reserve_ms|bytes|rows|head|dim|relative_l2|max_abs|"+
         "threads|min_tokens|max_tokens|images|load_ms|tokens|image_tokens|positions|chunks|elapsed_ms|accel_layers|safe_host)"+
         "=-?[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?)+");
     private static final Pattern HARDWARE=Pattern.compile(
-        "session memory device=(?:HTP0|Vulkan0|CPU) buffer=(?:HTP0|Vulkan0|CPU)(?:-HOST)? weight_bytes=[0-9]+ context_bytes=[0-9]+ compute_bytes=[0-9]+"+
+        "session memory device=(?:HTP0|Vulkan0|CPU|host) buffer=(?:HTP0|Vulkan0|CPU|CPU_Mapped)(?:-HOST)? weight_bytes=[0-9]+ context_bytes=[0-9]+ compute_bytes=[0-9]+"+
         "|session device name=HTP0 description=Hexagon async=[01] events=[01]"+
         "|session device=(?:HTP0|CPU) threads=[0-9]+ ctx=[0-9]+ batch=[0-9]+ ubatch=[0-9]+ cache=q8_0"+
         "|ggml-hex: HTP0 hwinfo: threads [0-9]+, hvx [0-9]+, hmx [0-9]+, vtcm [0-9]+ MB"+
@@ -258,17 +345,25 @@ public final class Engine {
         byte[] data=new byte[len];output.readFully(data);
         return new String(data,StandardCharsets.UTF_8);
     }
-    private void start(File file,int model,int ctx,Mode mode,Plan plan,File projector,List<File> images,Listener l,int version) throws Exception {
-        String device=plan.device();
-        String kv="q8_0";
+    private static int integer(JSONObject report,String name) throws IOException {
+        Object value=report.opt(name);
+        if(!(value instanceof Integer||value instanceof Long)||((Number)value).longValue()!=((Number)value).intValue())
+            throw new IOException("引擎缺少有效的计数。");
+        return ((Number)value).intValue();
+    }
+    private void start(File file,Session cfg,File projector,List<File> images,Listener l,int version) throws Exception {
+        Plan plan=cfg.plan;
+        Mode mode=cfg.mode;
+        int model=cfg.model,ctx=cfg.ctx;
+        String device=plan.device(),kv="q8_0";
         int batch=plan.batch,ubatch=plan.ubatch;
-        String key=file.getAbsolutePath()+"#"+ctx+device+kv+mode.name()+"#"+batch+"/"+ubatch+"#"+plan.layers;
+        String key=cfg.key(file);
         if(images.isEmpty()&&projector==null&&loaded()&&identity.equals(key))return;
         synchronized(lock){
             if(version!=revision || cancelled)throw new InterruptedException();
             terminate();
         }
-        l.onProgress(!images.isEmpty()?"正在载入本地模型和图片识别组件…":"正在载入本地模型  ·  "+(model==LFM3?mode.title:plan.description())+"…");
+        l.onProgress(!images.isEmpty()?"正在载入本地模型和图片识别组件…":"正在载入本地模型  ·  "+mode.title+"…");
         File exe=new File(lib,"libsession.so");
         if(!exe.canExecute())throw new IOException("本地推理程序不可用，请检查应用安装。");
         ProcessBuilder builder=new ProcessBuilder(exe.getAbsolutePath(),file.getAbsolutePath(),device,
@@ -276,14 +371,9 @@ public final class Engine {
         builder.directory(lib);
         Map<String,String> env=builder.environment();
         env.put("LD_LIBRARY_PATH",lib.getAbsolutePath()+":/vendor/lib64");
-        env.put("CB_NO_THINK","1");
+        parameters(env,cfg,projector,images);
         env.put("ADSP_LIBRARY_PATH",lib.getAbsolutePath());
         env.put("GGML_HEXAGON_LIBHTP_DIR",lib.getAbsolutePath());
-        env.put("GGML_HEXAGON_MM_SELECT","3");
-        env.put("GGML_HEXAGON_FA_SELECT",model!=0?"4":"3");
-        parameters(env,model,mode,plan,projector,images);
-        if(model!=0)env.put("GGML_HEXAGON_OPPOLL","1");
-        env.put("GGML_HEXAGON_OPLOWER","0");
         env.put("GGML_OPENCL_KERNEL_CACHE_DIR",cache.getAbsolutePath());
         env.put("TMPDIR",cache.getAbsolutePath());env.put("HOME",cache.getAbsolutePath());
         env.put("XDG_CACHE_HOME",cache.getAbsolutePath());env.put("HF_HUB_OFFLINE","1");
@@ -299,40 +389,48 @@ public final class Engine {
         int k=output.readUnsignedByte();String s=receive();
         if(k=='E')throw new IOException(s);
         JSONObject report=new JSONObject(s);
+        cfg.checkReady(integer(report,"model"),report.opt("mode"),integer(report,"thinking_budget"),report.opt("effort"));
         if(k!='R'||report.getInt("ctx")!=ctx||!device.equals(report.getString("device"))||
                 !kv.equals(report.getString("cache"))||report.getInt("batch")!=batch||report.getInt("ubatch")!=ubatch)
             throw new IOException("计算设备、窗口或分批大小与设置不一致。");
         if(report.optInt("images",0)!=images.size())throw new IOException("图片数量不匹配，请重新选择。");
         identity=images.isEmpty()?key:"";
         android.util.Log.i("CodebookEngine","ready model="+model+" mode="+mode.name()+" ctx="+ctx+
-            " device="+device+" cache="+kv+" batch="+batch+" ubatch="+ubatch+" load_ms="+report.optDouble("load_ms")+
+            " thinking_budget="+cfg.budget+" effort="+cfg.effort+" device="+device+" cache="+kv+" batch="+batch+" ubatch="+ubatch+" load_ms="+report.optDouble("load_ms")+
             " images="+images.size()+" vision_load_ms="+report.optDouble("vision_load_ms",0));
     }
     String generate(File file,int model,int ctx,Mode mode,boolean cpu,File projector,List<File> images,
-                    List<String[]> turns,String q,int max,Listener l) throws Exception {
+                    List<String[]> turns,String q,int max,int thinkingBudget,String effort,Listener l) throws Exception {
         long begin=SystemClock.elapsedRealtime();
         int version;
         synchronized(lock){
             if(running)throw new IllegalStateException("上一个回答正在生成。");
-            cancelled=false;running=true;stats="";version=revision;
+            cancelled=false;running=true;stats="";thinking="";version=revision;
         }
         boolean reuse=false;
         try{
-            Plan plan=plan(model,mode,cpu);
-            if(!validWindow(model,ctx))throw new IOException("上下文窗口设置无效。");
-            if(max>=ctx||(max!=512&&max!=1024&&max!=2048&&max!=4096))throw new IOException("输出上限设置无效。");
-            if(!file.canRead())throw new IOException("未找到模型，请重新导入。");
-            byte[] b=prompt(model,turns,q,!images.isEmpty());
-            start(file,model,ctx,mode,plan,projector,images,l,version);
+            Session cfg=new Session(model,ctx,mode,cpu,max,thinkingBudget,effort);
+            Plan plan=cfg.plan;
+            if(file==null||!file.isFile()||!file.canRead()||!file.getName().equals(ModelStore.FILES[model])||
+                    file.length()!=ModelStore.SIZES[model])
+                throw new IOException("模型文件不完整，请重新校验。");
+            if(images==null||turns==null||l==null)throw new IOException("请求数据不完整。");
+            byte[] b=prompt(cfg,turns,q,!images.isEmpty());
+            start(file,cfg,projector,images,l,version);
             l.onProgress(images.isEmpty()?"正在读取输入…":"正在读取 "+images.size()+" 张图片…");
-            input.writeInt(b.length);input.writeInt(max);input.write(b);input.flush();
+            cfg.writeRequest(input,b);
             StringBuilder answer=new StringBuilder();
+            ThoughtStream reasoning=new ThoughtStream(l);
             long first=-1;
             while(true){
                 if(cancelled||revision!=version)throw new InterruptedException();
                 int k=output.readUnsignedByte();
                 String data=receive();
-                if(k=='T'){
+                if(k=='H'){
+                    if(cfg.budget==0||answer.length()!=0)throw new IOException("思考内容出现的顺序与请求不符。");
+                    reasoning.append(data,SystemClock.elapsedRealtime());
+                }else if(k=='T'){
+                    if(answer.length()==0)reasoning.flush();
                     answer.append(data);
                     if(first<0&&answer.toString().trim().length()>0)first=SystemClock.elapsedRealtime()-begin;
                     if(first>=0)l.onText(answer.toString());
@@ -343,11 +441,17 @@ public final class Engine {
                     reuse=images.isEmpty()&&data.contains("上下文不足");
                     throw new IOException(data);
                 }else if(k=='D'){
+                    reasoning.flush();
                     JSONObject d=new JSONObject(data);
                     long elapsed=SystemClock.elapsedRealtime()-begin;
                     String result=answer.toString().trim();
                     if(result.isEmpty()||first<0)throw new IOException("模型未返回正文。");
-                    int generated=d.getInt("generated");
+                    int generated=integer(d,"generated");
+                    int thought=integer(d,"thinking_tokens"),truncated=integer(d,"thinking_truncated");
+                    int answerTokens=integer(d,"answer_tokens");
+                    int sparse=integer(d,"sparse_layers"),joint=integer(d,"joint_layers");
+                    cfg.checkCounters(generated,thought,truncated,answerTokens,sparse,joint);
+                    if(thought==0&&reasoning.length()>0)throw new IOException("思考计数与返回内容不符。");
                     int reused=d.getInt("reused");
                     int count=d.getInt("prompt");
                     double speed=d.getDouble("tps");
@@ -356,15 +460,25 @@ public final class Engine {
                     if(generated>1&&speed>0&&Double.isFinite(speed))
                         stats+=String.format(Locale.CHINA,"  ·  每秒 %.1f 个词元",speed);
                     stats+=String.format(Locale.CHINA,"\n输入 %,d  ·  复用 %,d  ·  输出 %,d",count,reused,generated);
-                    stats+="\n"+ModelStore.TITLES[model]+(model==LFM3?" · 已选"+mode.title:" · "+plan.description());
+                    stats+="\n"+ModelStore.TITLES[model]+"  ·  "+plan.description();
+                    stats+="\n已选"+mode.title+"  ·  峰值速读 "+sparse+" 层，双设备 "+joint+" 层";
+                    if(cfg.budget>0){
+                        String strength=model!=ModelStore.HORIZON?"":"high".equals(effort)?"高":"medium".equals(effort)?"中":"低";
+                        stats+="\n思考"+strength+"（含标记） "+thought+" / "+cfg.budget+" 个词元"+
+                                (thought==cfg.budget?"（已达上限）":truncated==1?"（提前结束）":"")+
+                                "  ·  正文 "+answerTokens+" / "+cfg.maximum+" 个词元";
+                    }
                     if(!images.isEmpty()){
                         if(d.getInt("images")!=images.size()||d.getInt("image_tokens")<=0)
                             throw new IOException("模型未能读取所有图片，请重新选择。");
                         stats+="\n本轮读取 "+images.size()+" 张图片 · "+d.getInt("image_tokens")+" 个图像词元";
                     }
-                    if(d.optInt("limit")==1)stats+="\n已达单次回答上限";
+                    if(d.optInt("limit")==1)stats+="\n已达正文上限";
+                    thinking=reasoning.result();
                     android.util.Log.i("CodebookEngine","turn first_visible_ms="+first+" elapsed_ms="+elapsed+
                         " prompt="+count+" reused="+reused+" generated="+generated+" tps="+speed+
+                        " thinking_tokens="+thought+" thinking_truncated="+truncated+" answer_tokens="+answerTokens+
+                        " sparse_layers="+sparse+" joint_layers="+joint+
                         " prefill_ms="+d.optDouble("prefill_ms")+" total_ms="+d.optDouble("total_ms")+" limit="+d.optInt("limit")+
                         " images="+images.size()+" image_tokens="+d.optInt("image_tokens")+" positions="+d.optInt("positions")+
                         " vision_eval_ms="+d.optDouble("vision_eval_ms",0));
@@ -379,7 +493,7 @@ public final class Engine {
                 if(mode!=null&&mode.sparse&&tail.contains("sparse error"))
                     throw new IOException("长文速读未完成，请在设置中选择「完整注意力」后重试。",ex);
                 if(mode!=null&&mode.joint&&tail.contains("joint error"))
-                    throw new IOException("双设备计算未完成，请在设置中选择「完整注意力」后重试。",ex);
+                    throw new IOException("双设备计算未完成，请在设置中取消勾选「双设备」后重试。",ex);
                 if(tail.contains("runtime link error"))
                     throw new IOException("系统未能加载骁龙运行库。",ex);
                 if(tail.contains("allocation failed"))
